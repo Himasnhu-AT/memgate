@@ -1,0 +1,556 @@
+//! One guarded job: queue for admission, run the command in its own process
+//! group, watch its memory, and stop the whole tree when needed.
+
+use std::ffi::OsString;
+use std::io;
+use std::os::unix::process::CommandExt;
+use std::process::{Command, Stdio};
+use std::thread::sleep;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use crate::config::Settings;
+use crate::ledger::{self, AdmitParams, Decision, Entry, State, Store};
+use crate::sys::{self, Proc};
+use crate::units::{fmt_dur, fmt_size};
+use crate::{signals, terminal, tree};
+
+/// How often the child and signals are checked between memory polls.
+const TICK: Duration = Duration::from_millis(20);
+
+pub struct JobSpec {
+    pub argv: Vec<OsString>,
+    /// The command as shown in messages and `memgate status`.
+    pub label: String,
+    pub settings: Settings,
+    pub exclusive: bool,
+    pub retry: u32,
+    /// Extra environment for the command.
+    pub env: Vec<(String, String)>,
+    pub quiet: bool,
+    /// Give the job the terminal (see `terminal`).
+    pub interactive: bool,
+    pub stdin_null: bool,
+    /// Take part in machine-wide coordination. Off for a memgate running
+    /// inside another memgate job, which already holds a slot.
+    pub gated: bool,
+    /// Prefix for messages: `memgate` or `memgate[3]` in a batch.
+    pub prefix: String,
+}
+
+impl JobSpec {
+    fn say(&self, msg: &str) {
+        if !self.quiet {
+            eprintln!("{}: {msg}", self.prefix);
+        }
+    }
+
+    fn warn(&self, msg: &str) {
+        eprintln!("{}: {msg}", self.prefix);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Killed {
+    /// The job passed its own `--max-gb`.
+    Cap,
+    /// The machine fell under `--floor-gb` and this was the newest job.
+    Pressure,
+}
+
+#[derive(Debug, Clone)]
+pub struct Outcome {
+    pub code: i32,
+    pub peak: u64,
+    pub elapsed: Duration,
+    pub killed: Option<Killed>,
+    /// A signal (Ctrl-C, SIGTERM, SIGHUP) arrived while the job was queued or running.
+    pub interrupted: bool,
+    /// The job never started (interrupted while queued, or not runnable).
+    pub started: bool,
+}
+
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+/// The command line as one string, quoting arguments that need it.
+pub fn label(argv: &[OsString]) -> String {
+    let mut s = argv
+        .iter()
+        .map(|a| {
+            let a = a.to_string_lossy();
+            if a.is_empty()
+                || a.chars()
+                    .any(|c| c.is_whitespace() || "'\"\\$`;&|<>(){}*?".contains(c))
+            {
+                format!("'{}'", a.replace('\'', "'\\''"))
+            } else {
+                a.into_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    if s.chars().count() > 300 {
+        s = s.chars().take(299).collect::<String>() + "…";
+    }
+    s
+}
+
+/// Runs the job to completion, including re-queues after pressure kills.
+pub fn run(store: &Store, spec: &JobSpec) -> Outcome {
+    let t0 = Instant::now();
+    let mut out = Outcome {
+        code: 0,
+        peak: 0,
+        elapsed: Duration::ZERO,
+        killed: None,
+        interrupted: false,
+        started: false,
+    };
+    let gate = if spec.gated {
+        match Gate::register(store, spec) {
+            Ok(g) => Some(g),
+            Err(e) => {
+                spec.warn(&format!(
+                    "cannot use the state directory {}: {e}",
+                    store.dir().display()
+                ));
+                out.code = 1;
+                return out;
+            }
+        }
+    } else {
+        None
+    };
+    let mut retries_left = spec.retry;
+    loop {
+        if let Some(g) = &gate {
+            if let Err(sig) = g.wait_turn(spec) {
+                out.code = 128 + sig;
+                out.interrupted = true;
+                break;
+            }
+        }
+        let r = supervise(gate.as_ref(), spec);
+        out.started |= r.started;
+        out.peak = out.peak.max(r.peak);
+        out.code = r.code;
+        out.killed = r.killed;
+        out.interrupted = r.interrupted;
+        if let (Some(g), Some(Killed::Pressure), false) = (&gate, r.killed, r.interrupted) {
+            if retries_left > 0 {
+                retries_left -= 1;
+                g.requeue();
+                spec.say(&format!(
+                    "re-queued after the memory-pressure kill (retry {} of {})",
+                    spec.retry - retries_left,
+                    spec.retry
+                ));
+                continue;
+            }
+        }
+        break;
+    }
+    out.elapsed = t0.elapsed();
+    out
+}
+
+/// This job's place in the ledger. Dropping it removes the entry.
+struct Gate<'a> {
+    store: &'a Store,
+    id: u64,
+    template: Entry,
+}
+
+impl<'a> Gate<'a> {
+    fn register(store: &'a Store, spec: &JobSpec) -> io::Result<Gate<'a>> {
+        let mut template = Entry {
+            id: 0,
+            owner_pid: std::process::id() as i32,
+            owner_start: sys::self_start(),
+            state: State::Waiting,
+            exclusive: spec.exclusive,
+            command: spec.label.clone(),
+            cwd: std::env::current_dir()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+            queued_ms: now_ms(),
+            started_ms: None,
+            reserve: spec.settings.reserve,
+            child_pid: None,
+            child_start: None,
+            rss: 0,
+            peak: 0,
+            kill_request: None,
+        };
+        let id = store.with(|l| {
+            let id = l.next_id.max(1);
+            l.next_id = id + 1;
+            template.id = id;
+            l.entries.push(template.clone());
+            id
+        })?;
+        template.id = id;
+        Ok(Gate {
+            store,
+            id,
+            template,
+        })
+    }
+
+    /// Our entry, put back if it went missing (the ledger was reset).
+    fn entry<'l>(&self, l: &'l mut ledger::Ledger) -> &'l mut Entry {
+        if l.get(self.id).is_none() {
+            l.entries.push(self.template.clone());
+            l.next_id = l.next_id.max(self.id + 1);
+        }
+        l.get_mut(self.id).expect("entry just ensured")
+    }
+
+    /// Waits until admitted. `Err(signal)` if interrupted first.
+    fn wait_turn(&self, spec: &JobSpec) -> Result<(), i32> {
+        let s = &spec.settings;
+        let params = AdmitParams {
+            slots: s.slots,
+            need: s.start.max(s.floor),
+            ramp_ms: s.ramp.as_millis() as u64,
+        };
+        let since = Instant::now();
+        let mut shown: Option<std::mem::Discriminant<ledger::WaitReason>> = None;
+        loop {
+            if let Some(sig) = signals::received() {
+                return Err(sig);
+            }
+            let available = sys::available_memory();
+            let now = now_ms();
+            let decision = self.store.with(|l| {
+                self.entry(l);
+                let d = ledger::admit(l, self.id, available, &params, now);
+                if d == Decision::Admit {
+                    let e = self.entry(l);
+                    e.state = State::Running;
+                    e.started_ms = Some(now);
+                    e.kill_request = None;
+                }
+                d
+            });
+            match decision {
+                Ok(Decision::Admit) => {
+                    if shown.is_some() {
+                        spec.say(&format!(
+                            "starting after {} in the queue",
+                            fmt_dur(since.elapsed())
+                        ));
+                    }
+                    return Ok(());
+                }
+                Ok(Decision::Wait(reason)) => {
+                    let kind = std::mem::discriminant(&reason);
+                    if shown != Some(kind) {
+                        spec.say(&format!("waiting: {reason}"));
+                        shown = Some(kind);
+                    }
+                }
+                Err(e) => spec.warn(&format!("ledger error: {e}; retrying")),
+            }
+            nap(s.poll);
+        }
+    }
+
+    fn set_child(&self, pid: i32, start: u64) {
+        let _ = self.store.with(|l| {
+            let e = self.entry(l);
+            e.child_pid = Some(pid);
+            e.child_start = Some(start);
+        });
+    }
+
+    /// Reports RSS and decides on machine pressure. Returns a reason if this
+    /// job must be killed for pressure (chosen by us or by another memgate).
+    fn tick(&self, rss: u64, peak: u64, available: u64, s: &Settings) -> Option<String> {
+        let now = now_ms();
+        let settle = s.settle.as_millis() as u64;
+        self.store
+            .with(|l| {
+                let e = self.entry(l);
+                e.rss = rss;
+                e.peak = peak;
+                let mut mine = e.kill_request.take();
+                if mine.is_none() && available < s.floor {
+                    if let Some(victim) = ledger::pressure_victim(l, now, settle) {
+                        let why = format!(
+                            "available memory {} is under the floor of {}; stopping the newest job first",
+                            fmt_size(available),
+                            fmt_size(s.floor)
+                        );
+                        if victim == self.id {
+                            mine = Some(why);
+                        } else if let Some(v) = l.get_mut(victim) {
+                            v.kill_request = Some(why);
+                        }
+                    }
+                }
+                if mine.is_some() {
+                    self.entry(l).state = State::Killing;
+                    l.last_pressure_kill_ms = now;
+                }
+                mine
+            })
+            .ok()
+            .flatten()
+    }
+
+    fn mark_killing(&self) {
+        let _ = self.store.with(|l| self.entry(l).state = State::Killing);
+    }
+
+    fn pressure_kill_done(&self) {
+        let _ = self.store.with(|l| l.last_pressure_kill_ms = now_ms());
+    }
+
+    fn requeue(&self) {
+        let _ = self.store.with(|l| {
+            let e = self.entry(l);
+            // Same ticket: a retried job keeps its place ahead of later arrivals.
+            e.state = State::Waiting;
+            e.started_ms = None;
+            e.child_pid = None;
+            e.child_start = None;
+            e.rss = 0;
+            e.kill_request = None;
+        });
+    }
+}
+
+impl Drop for Gate<'_> {
+    fn drop(&mut self) {
+        let id = self.id;
+        let _ = self.store.with(|l| l.entries.retain(|e| e.id != id));
+    }
+}
+
+/// Sleeps up to `d`, returning early when a signal arrives.
+fn nap(d: Duration) {
+    let end = Instant::now() + d;
+    let seen = signals::count();
+    while signals::count() == seen {
+        let now = Instant::now();
+        if now >= end {
+            return;
+        }
+        sleep(TICK.min(end - now));
+    }
+}
+
+enum ChildState {
+    Running,
+    Stopped,
+    Exited(i32),
+}
+
+fn poll_child(pid: i32) -> ChildState {
+    let mut status = 0;
+    // SAFETY: waitpid on our own child.
+    let r = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG | libc::WUNTRACED) };
+    if r == 0 {
+        ChildState::Running
+    } else if r == pid {
+        if libc::WIFSTOPPED(status) {
+            ChildState::Stopped
+        } else {
+            ChildState::Exited(status)
+        }
+    } else if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+        ChildState::Running
+    } else {
+        // ECHILD: nothing left to wait for.
+        ChildState::Exited(255 << 8)
+    }
+}
+
+fn exit_code(status: i32) -> i32 {
+    if libc::WIFEXITED(status) {
+        libc::WEXITSTATUS(status)
+    } else if libc::WIFSIGNALED(status) {
+        128 + libc::WTERMSIG(status)
+    } else {
+        1
+    }
+}
+
+struct RunResult {
+    code: i32,
+    peak: u64,
+    killed: Option<Killed>,
+    interrupted: bool,
+    started: bool,
+}
+
+/// Spawns the command and watches it until it exits.
+fn supervise(gate: Option<&Gate>, spec: &JobSpec) -> RunResult {
+    let s = &spec.settings;
+    let mut res = RunResult {
+        code: 0,
+        peak: 0,
+        killed: None,
+        interrupted: false,
+        started: false,
+    };
+    let mut cmd = Command::new(&spec.argv[0]);
+    cmd.args(&spec.argv[1..]);
+    cmd.envs(spec.env.iter().map(|(k, v)| (k, v)));
+    if let Some(g) = gate {
+        // Lets a memgate inside this job know it already holds a slot.
+        cmd.env("MEMGATE_JOB_ID", g.id.to_string());
+    }
+    if spec.stdin_null {
+        cmd.stdin(Stdio::null());
+    }
+    let interactive = spec.interactive;
+    // SAFETY: child_setup only makes async-signal-safe calls.
+    unsafe {
+        cmd.pre_exec(move || terminal::child_setup(interactive));
+    }
+    let child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            spec.warn(&format!("cannot run `{}`: {e}", spec.label));
+            res.code = if e.kind() == io::ErrorKind::NotFound {
+                127
+            } else {
+                126
+            };
+            return res;
+        }
+    };
+    res.started = true;
+    let pid = child.id() as i32;
+    // We reap the child ourselves with waitpid; std's handle is not needed.
+    drop(child);
+    if let Some(g) = gate {
+        g.set_child(pid, sys::proc_start(pid).unwrap_or(0));
+    }
+
+    let mut members: Vec<Proc> = Vec::new();
+    let mut deadline: Option<Instant> = None;
+    let mut hard_killed = false;
+    // Start at 0 so a signal that arrived while we were spawning is forwarded too.
+    let mut seen_signals = 0;
+    let mut next_check = Instant::now();
+
+    let status = loop {
+        match poll_child(pid) {
+            ChildState::Exited(st) => break st,
+            ChildState::Stopped if interactive => terminal::suspend_with(pid),
+            ChildState::Stopped | ChildState::Running => {}
+        }
+        let now = Instant::now();
+
+        let n = signals::count();
+        if n > seen_signals {
+            seen_signals = n;
+            res.interrupted = true;
+            let sig = signals::last();
+            if deadline.is_none() {
+                if let Some(g) = gate {
+                    g.mark_killing();
+                }
+                tree::signal(pid, &tree::current_with(pid, &members), sig);
+                deadline = Some(now + s.grace);
+            } else if !hard_killed {
+                // A second signal: stop waiting.
+                tree::signal(pid, &tree::current_with(pid, &members), libc::SIGKILL);
+                hard_killed = true;
+            }
+        }
+        if let Some(d) = deadline {
+            if !hard_killed && now >= d {
+                tree::signal(pid, &tree::current_with(pid, &members), libc::SIGKILL);
+                hard_killed = true;
+            }
+        }
+
+        if now >= next_check {
+            next_check = now + s.poll;
+            let current = tree::members(&sys::processes(), pid);
+            let rss = tree::total_rss(&current);
+            if !current.is_empty() {
+                members = current;
+            }
+            res.peak = res.peak.max(rss);
+            if deadline.is_none() {
+                let mut reason = None;
+                if rss > s.max {
+                    reason = Some((
+                        Killed::Cap,
+                        format!(
+                            "its RSS {} is over the cap of {}",
+                            fmt_size(rss),
+                            fmt_size(s.max)
+                        ),
+                    ));
+                    if let Some(g) = gate {
+                        g.mark_killing();
+                    }
+                } else if let Some(g) = gate {
+                    let available = sys::available_memory();
+                    if let Some(why) = g.tick(rss, res.peak, available, s) {
+                        reason = Some((Killed::Pressure, why));
+                    }
+                }
+                if let Some((kind, why)) = reason {
+                    spec.warn(&format!("killing `{}`: {why}", spec.label));
+                    res.killed = Some(kind);
+                    tree::signal(pid, &members, libc::SIGTERM);
+                    deadline = Some(now + s.grace);
+                }
+            }
+        }
+        sleep(TICK);
+    };
+
+    // After a kill or a signal, nothing of the job may outlive it.
+    if res.killed.is_some() || res.interrupted || libc::WIFSIGNALED(status) {
+        let left = tree::current_with(pid, &members);
+        tree::signal(pid, &left, libc::SIGKILL);
+    }
+    if interactive {
+        terminal::take_back();
+    }
+    res.code = if res.killed.is_some() {
+        137
+    } else {
+        exit_code(status)
+    };
+    if res.killed == Some(Killed::Pressure) {
+        if let Some(g) = gate {
+            g.pressure_kill_done();
+        }
+    }
+    res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn labels_quote_what_a_shell_would_split() {
+        let argv: Vec<OsString> = ["cargo", "build", "--release", "a b", "it's", ""]
+            .iter()
+            .map(OsString::from)
+            .collect();
+        assert_eq!(label(&argv), r#"cargo build --release 'a b' 'it'\''s' ''"#);
+        let long: Vec<OsString> = vec![OsString::from("x".repeat(500))];
+        assert_eq!(label(&long).chars().count(), 300);
+    }
+
+    #[test]
+    fn exit_codes() {
+        assert_eq!(exit_code(3 << 8), 3);
+        assert_eq!(exit_code(libc::SIGKILL), 137);
+        assert_eq!(exit_code(libc::SIGINT), 130);
+    }
+}
