@@ -5,8 +5,8 @@ edition = "2021"
 rust-version = "1.85"
 description = "Run builds and other heavy commands without exhausting memory: a daemonless, machine-wide gate for many terminals or agents at once"
 license = "MIT"
-# Replace OWNER with the GitHub account before publishing.
-repository = "https://github.com/OWNER/memgate"
+repository = "https://github.com/himasnhu-at/memgate"
+homepage = "https://github.com/himasnhu-at/memgate"
 readme = "README.md"
 keywords = ["memory", "oom", "cargo", "build", "cli"]
 categories = ["command-line-utilities", "development-tools::build-utils"]

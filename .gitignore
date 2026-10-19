@@ -2,3 +2,6 @@
 .DS_Store
 # A state directory kept in the checkout (MEMGATE_STATE_DIR=.memgate)
 /.memgate/
+# Local code-index cache
+/graft/
+/.ignore
