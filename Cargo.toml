@@ -4,13 +4,13 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
 description = "Run builds and other heavy commands without exhausting memory: a daemonless, machine-wide gate for many terminals or agents at once"
-license = "MIT OR Apache-2.0"
+license = "MIT"
 # Replace OWNER with the GitHub account before publishing.
 repository = "https://github.com/OWNER/memgate"
 readme = "README.md"
 keywords = ["memory", "oom", "cargo", "build", "cli"]
 categories = ["command-line-utilities", "development-tools::build-utils"]
-include = ["src/**", "examples/**", "tests/**", "Cargo.toml", "Cargo.lock", "README.md", "CHANGELOG.md", "LICENSE-MIT", "LICENSE-APACHE"]
+include = ["src/**", "examples/**", "tests/**", "Cargo.toml", "Cargo.lock", "README.md", "CHANGELOG.md", "LICENSE"]
 
 [dependencies]
 clap = { version = "4.5", features = ["derive"] }

@@ -1,5 +1,4 @@
-/target
+/target/
 .DS_Store
-
-# graft's local graph cache — regenerable, not committed (run `graft build`).
-/graft/
+# A state directory kept in the checkout (MEMGATE_STATE_DIR=.memgate)
+/.memgate/
