@@ -1,0 +1,43 @@
+# Changelog
+
+All notable changes to this project are documented here. The format is
+based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the
+project follows [Semantic Versioning](https://semver.org/).
+
+## [0.1.0] - 2026-10-19
+
+First release.
+
+### Added
+
+- `memgate run [OPTIONS] -- CMD` (shorthand `memgate -- CMD`): runs a
+  command in its own process group, passes its exit code through, and
+  exits 137 with the reason on stderr when memgate kills it. Prints the
+  peak RSS of the process tree.
+- Machine-wide coordination without a daemon: an `flock`-protected JSON
+  ledger in a per-user state directory, fair FIFO admission, `--slots`,
+  `--start-gb`, and `--reserve-gb` reservations for jobs that are still
+  ramping up.
+- `--max-gb` per-job cap on the process tree's RSS.
+- `--floor-gb` machine floor: kills the most recently started job first,
+  one at a time; `--retry N` re-queues a job killed this way.
+- `--exclusive` to run a job alone.
+- `memgate batch [-j N | --seq] [--keep-going] [FILE|-]`: runs a list of
+  commands, each guarded, with a summary.
+- `memgate status [--json]`: running and queued jobs, RSS, available
+  memory, slots.
+- Ctrl-C, SIGTERM and SIGHUP forwarding with SIGKILL escalation after
+  `--grace-secs`; no orphans after a kill or a signal; cleanup of entries
+  and leftover processes from a memgate that was itself killed.
+- Terminal job control for interactive commands.
+- Nested memgate calls inside a job run directly instead of taking a
+  second slot.
+- Cargo defaults: `CARGO_BUILD_JOBS`, `RUST_TEST_THREADS`,
+  `NEXTEST_TEST_THREADS`, `CARGO_INCREMENTAL=0` when unset; `--jobs`,
+  `--test-threads`, `--no-env`.
+- Configuration: flags, then `MEMGATE_*` environment variables, then
+  `~/.config/memgate/config.toml`, then defaults scaled to the machine's
+  RAM and CPUs.
+- macOS (sysctl, libproc) and Linux (`/proc`) support.
+
+[0.1.0]: https://github.com/OWNER/memgate/releases/tag/v0.1.0

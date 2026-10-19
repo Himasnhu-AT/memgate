@@ -21,7 +21,7 @@ Sizes are in GB unless suffixed: 9, 2.5, 512M, 12G.";
 const AFTER_HELP: &str = "\
 Examples:
   memgate -- cargo build --release
-  memgate run --max-gb 12 --jobs 2 -- cargo build --release --target universal-apple-darwin
+  memgate run --max-gb 12 --jobs 2 -- cargo build --release
   memgate run --exclusive -- cargo test --workspace
   memgate batch -j 2 commands.txt
   memgate status --json";

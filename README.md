@@ -1,0 +1,316 @@
+# memgate
+
+Run builds and other heavy commands without letting them exhaust the
+machine's memory, even when many of them start at once from different
+terminals.
+
+```sh
+memgate -- cargo build --release
+```
+
+## The problem
+
+Several terminals, scripts or AI coding agents on one laptop each decide to
+run `cargo build`, `cargo test` or a linker-heavy release build. Each one
+alone fits in memory; four at once don't. The machine starts swapping hard,
+everything freezes, and on macOS the kernel may kill something you cared
+about, or the whole session locks up.
+
+memgate is a small wrapper that every caller puts in front of a heavy
+command. All memgate processes on the machine coordinate through a shared
+ledger file, with no daemon:
+
+- **Slots.** At most `--slots` guarded jobs run at once, machine-wide.
+  The others wait in a fair first-in, first-out queue.
+- **Admission by memory.** A job starts only when enough memory is
+  available, after subtracting what jobs that just started are about to use.
+- **Per-job cap.** A job whose process tree passes `--max-gb` is killed
+  (exit code 137, reason on stderr). Only that job is killed.
+- **Machine floor.** When available memory falls under `--floor-gb`, the
+  most recently started job is killed first, one at a time, so the oldest
+  work survives. `--retry N` puts a job killed this way back in the queue.
+- **Nothing left behind.** The command runs in its own process group;
+  memgate stops the whole tree, forwards Ctrl-C and SIGTERM, and the next
+  memgate cleans up after one that was itself killed.
+- **Cargo-friendly defaults.** `CARGO_BUILD_JOBS`, `RUST_TEST_THREADS`,
+  `NEXTEST_TEST_THREADS` and `CARGO_INCREMENTAL=0` are set when they aren't
+  already, scaled to the machine.
+
+## Install
+
+```sh
+cargo install memgate
+```
+
+macOS and Linux are supported.
+
+## Quick start
+
+```sh
+# Instead of `cargo build --release`:
+memgate -- cargo build --release
+
+# Options go before the command (or before `--`):
+memgate run --max-gb 12 --jobs 2 -- cargo build --release
+
+# What is running and waiting right now:
+memgate status
+```
+
+When memgate has to wait, it says why:
+
+```text
+memgate: waiting: 2 of 2 slots busy
+memgate: starting after 41.2s in the queue
+...
+memgate: peak 3.42 GB, exit 0, 2m10s
+```
+
+and when it kills something:
+
+```text
+memgate: killing `cargo build --release`: its RSS 12.31 GB is over the cap of 12.00 GB
+memgate: peak 12.31 GB, killed at its cap, exit 137, 4m02s
+```
+
+Give the same instruction to every agent or script that builds on the
+machine, for example in an agent's instructions file:
+
+```text
+Run every cargo build/test/bench through memgate: `memgate -- cargo test`.
+It may wait for a free slot; that is expected.
+```
+
+## Examples
+
+### Cargo
+
+```sh
+memgate -- cargo test --workspace
+memgate -- cargo nextest run          # NEXTEST_TEST_THREADS is set too
+memgate run --max-gb 4 -- cargo clippy --all-targets
+
+# Fat-LTO release builds for two targets at once need fewer jobs and a higher cap:
+memgate run --jobs 2 --max-gb 12 -- \
+    cargo build --release --target aarch64-apple-darwin --target x86_64-apple-darwin
+```
+
+`--jobs` and `--test-threads` override values you already exported; the
+defaults only fill in variables that are unset. `--no-env` sets nothing.
+
+### Sequential or parallel
+
+```sh
+# Wait until nothing else is running, and keep others waiting until done:
+memgate run --exclusive -- cargo build --release
+
+# Run a list of commands, two at a time (each still needs a free slot):
+memgate batch -j 2 jobs.txt
+
+# One after another, stopping at the first failure:
+memgate batch --seq jobs.txt
+
+# Run them all, even after a failure:
+memgate batch --seq --keep-going jobs.txt
+```
+
+A batch file has one command per line, run with `sh -c`; blank lines and
+lines starting with `#` are skipped. `memgate batch -` (or no file) reads
+the list from stdin:
+
+```text
+# jobs.txt
+cargo build -p server
+cargo build -p client
+cd tools && cargo test
+```
+
+At the end, batch prints a summary and exits with 1 if any command failed
+or was not run:
+
+```text
+memgate: batch: 2 ok, 1 failed, 0 not run (1m31s)
+  ok              52.0s   2.10 GB  cargo build -p server
+  exit 101        12.3s   1.40 GB  cargo build -p client
+  ok              27.4s    900 MB  cd tools && cargo test
+```
+
+### Status
+
+```text
+$ memgate status
+available 11.20 GB of 24.00 GB (floor 2.40 GB, start 6.00 GB) · 2 of 2 slots in use
+running:
+  [41] pid 81234   rss   3.10 GB  peak   3.52 GB    2m10s  cargo build --release
+  [43] pid 81302   rss   1.02 GB  peak   1.02 GB    12.0s  cargo test
+queued:
+  1. [44] pid 81377   waiting    8.1s  cargo bench  [exclusive]
+```
+
+`memgate status --json` prints the same as JSON:
+
+```json
+{
+  "version": "0.1.0",
+  "state_dir": "...",
+  "total_bytes": 25769803776,
+  "available_bytes": 12025908428,
+  "settings": { "slots": 2, "max_bytes": 9663676416, "floor_bytes": 2576980377,
+                "start_bytes": 6442450944, "reserve_bytes": 6442450944 },
+  "running": [ { "id": 41, "pid": 81233, "child_pid": 81234, "state": "running",
+                 "command": "cargo build --release", "cwd": "...", "exclusive": false,
+                 "queued_ms": 1760000000000, "started_ms": 1760000000500,
+                 "rss_bytes": 3328599654, "peak_bytes": 3779571220,
+                 "reserve_bytes": 6442450944 } ],
+  "queued": [ { "id": 44, "position": 1, "pid": 81377, "command": "cargo bench",
+                "cwd": "...", "exclusive": true, "queued_ms": 1760000123000,
+                "reserve_bytes": 6442450944 } ]
+}
+```
+
+`pid` is the memgate process; `child_pid` leads the job's process group.
+
+## Options and configuration
+
+| Option | Environment | Config key | Default |
+| --- | --- | --- | --- |
+| `--max-gb SIZE` | `MEMGATE_MAX_GB` | `max_gb` | 3/8 of RAM |
+| `--floor-gb SIZE` | `MEMGATE_FLOOR_GB` | `floor_gb` | 1/10 of RAM, at least 1 GB |
+| `--start-gb SIZE` | `MEMGATE_START_GB` | `start_gb` | 1/4 of RAM |
+| `--reserve-gb SIZE` | `MEMGATE_RESERVE_GB` | `reserve_gb` | same as start |
+| `--slots N` | `MEMGATE_SLOTS` | `slots` | 1 per 12 GB of RAM, at least 1 |
+| `--ramp-secs SECS` | `MEMGATE_RAMP_SECS` | `ramp_secs` | 60 |
+| `--grace-secs SECS` | `MEMGATE_GRACE_SECS` | `grace_secs` | 5 |
+| `--jobs N` | `MEMGATE_JOBS` | `jobs` | 1 per 4 GB of RAM, at most the CPU count |
+| `--test-threads N` | `MEMGATE_TEST_THREADS` | `test_threads` | 1 per 6 GB of RAM, at most the CPU count |
+
+Sizes are in GB unless they have a unit: `9`, `2.5`, `512M`, `12G`
+(binary units: 1G = 1024M). On a 24 GB machine the defaults are a 9 GB cap,
+a 2.4 GB floor, 6 GB to start, 2 slots, 6 build jobs and 4 test threads.
+
+Flags win over environment variables, which win over the config file,
+which wins over the defaults. The config file is
+`$MEMGATE_CONFIG`, or else `$XDG_CONFIG_HOME/memgate/config.toml`, or else
+`~/.config/memgate/config.toml`. It holds flat `key = value` lines:
+
+```toml
+# ~/.config/memgate/config.toml
+slots = 2
+max_gb = 9
+floor_gb = 2.5
+start_gb = 6
+```
+
+Other flags: `--exclusive`, `--retry N`, `--no-env`, `-q/--quiet` (only
+errors and kill reasons are printed).
+
+Since every job compares against its own settings, give all callers the
+same `slots` (the config file is the easy way).
+
+## How the coordination works
+
+There is no server. The state directory holds `ledger.json` and a lock file:
+
+- macOS: `~/Library/Caches/memgate`
+- Linux: `$XDG_RUNTIME_DIR/memgate`, else `~/.cache/memgate`
+- anywhere: `$MEMGATE_STATE_DIR`
+
+Every memgate takes an exclusive `flock` on the lock file, reads the ledger,
+makes a small change and writes it back atomically (write, then rename).
+The lock is held for microseconds at a time.
+
+1. **Queue.** A new job takes the next ticket number and joins the queue.
+   Every poll interval (1 s) it checks whether it may start. Only the
+   job with the lowest ticket may start, so a big or exclusive job is not
+   overtaken forever by small ones behind it.
+2. **Admission.** The head of the queue starts when all of these hold:
+   no exclusive job is running; if it is exclusive itself, nothing is
+   running; fewer than `slots` jobs are running; and the available memory,
+   minus what recently started jobs have reserved but not yet used, is at
+   least the larger of `--start-gb`, `--floor-gb` and its own
+   `--reserve-gb`.
+3. **Reservations.** Without them, two jobs queued behind a third would
+   both see 6 GB free the moment it finishes and both start, though only
+   one fits. So a job that just started counts as using
+   `reserve - current RSS` for its first `--ramp-secs`, or until it has
+   grown into its reservation.
+4. **Monitoring.** Each memgate measures its job's process tree (the
+   leader, its process group, and all descendants) every second, records
+   RSS and peak in the ledger, and kills the job past `--max-gb`.
+5. **Machine pressure.** Any memgate that sees available memory under
+   `--floor-gb` picks the most recently started job and marks it in the
+   ledger; that job's memgate kills it. No other job is chosen while a kill
+   is in progress, or for a few seconds after it, so the freed memory is
+   seen before deciding again. If memory stays low, the next-newest job goes
+   next.
+6. **Stopping.** memgate sends SIGTERM to the process group and to every
+   descendant it saw, waits `--grace-secs`, then sends SIGKILL. After a
+   kill or a signal, anything left of the tree is killed too. Ctrl-C and
+   SIGTERM are forwarded the same way; a second Ctrl-C kills at once.
+7. **Cleanup.** Entries whose memgate is gone (checked by pid and process
+   start time, so a reused pid isn't mistaken for the owner) are removed by
+   the next memgate that opens the ledger, including `memgate status`, and
+   whatever that job left running is killed. On Linux the job's direct
+   child also gets `PR_SET_PDEATHSIG`.
+8. **Nesting.** memgate sets `MEMGATE_JOB_ID` for its command. A memgate
+   started inside a job (a build script, a `make` target, a batch line)
+   sees that its parent job already holds a slot and runs the command
+   directly, still applying its own `--max-gb`, instead of deadlocking on a
+   second slot.
+
+When stdin is a terminal and memgate runs in the foreground, the job gets
+the terminal like any shell job: keyboard input and Ctrl-C go to it
+directly, and Ctrl-Z suspends memgate together with it.
+
+## Platform notes
+
+- **Available memory.** On macOS, `kern.memorystatus_level` (the kernel's
+  percentage of free memory, counting reclaimable caches, the number
+  `memory_pressure` prints) times `hw.memsize`. On Linux, `MemAvailable`
+  from `/proc/meminfo`.
+- **Process trees and RSS.** On macOS, `proc_listallpids` and
+  `proc_pidinfo` (libproc). On Linux, `/proc/<pid>/stat`.
+- **RSS** is summed over the tree. Pages shared between processes are
+  counted once per process, so the sum can exceed what the job really
+  uses; set the cap with that in mind.
+- The state directory is per user. Two users don't see each other's jobs
+  unless they point `MEMGATE_STATE_DIR` at a directory both can write.
+
+## Limits and non-goals
+
+- **Cooperative.** Only jobs started through memgate take slots and can be
+  killed. The memory checks see everything on the machine, though: a
+  browser using 10 GB delays admission and can trigger the floor, which
+  then kills guarded jobs, never anything else.
+- **Polling, not a hard limit.** Memory is sampled once a second. A process
+  that allocates several GB within a second can overshoot the cap before it
+  is stopped. memgate doesn't use cgroups or kernel memory limits.
+- **One machine.** Coordination is through a local file; it is not meant
+  for NFS or for containers that don't share the state directory.
+- **Settings are per caller.** Each job applies its own cap and floor, and
+  checks slots against its own `slots` value.
+- **A stuck queue head blocks the queue.** If the first waiting memgate is
+  stopped (for example with Ctrl-Z in a terminal you forgot about), jobs
+  behind it wait. `memgate status` shows who is first.
+- **Commands left running on purpose survive.** After a normal exit,
+  memgate leaves background processes the command started (a compiler
+  cache server, say). The tree is swept only after a kill or a signal.
+- macOS and Linux only.
+
+## Testing hooks
+
+These environment variables exist for memgate's own tests and may change:
+`MEMGATE_TEST_TOTAL_MB` and `MEMGATE_TEST_AVAILABLE_MB` fake the machine's
+memory, `MEMGATE_TEST_AVAILABLE_FILE` names a file whose number (MB) is
+read as available memory on every check, `MEMGATE_POLL_MS` sets the poll
+interval and `MEMGATE_SETTLE_MS` the pause between pressure kills.
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
+[MIT license](LICENSE-MIT) at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally
+submitted for inclusion in this crate by you, as defined in the Apache-2.0
+license, shall be dual licensed as above, without any additional terms or
+conditions.
