@@ -140,8 +140,8 @@ fn print_text(l: &Ledger, s: &Settings, total: u64, available: u64, procs: &[Pro
 }
 
 pub fn main(a: StatusArgs) -> i32 {
-    let settings = match config::load(&Overrides::default(), false) {
-        Ok(s) => s,
+    let settings = match config::load(&Overrides::default(), None) {
+        Ok(r) => r.settings,
         Err(e) => {
             note!("memgate: {e}");
             return 2;

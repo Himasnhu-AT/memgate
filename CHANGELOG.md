@@ -35,9 +35,11 @@ First release.
 - Cargo defaults: `CARGO_BUILD_JOBS`, `RUST_TEST_THREADS`,
   `NEXTEST_TEST_THREADS`, `CARGO_INCREMENTAL=0` when unset; `--jobs`,
   `--test-threads`, `--no-env`.
-- Configuration: flags, then `MEMGATE_*` environment variables, then
-  `~/.config/memgate/config.toml`, then defaults scaled to the machine's
-  RAM and CPUs.
+- Configuration: flags, then `MEMGATE_*` environment variables, then a
+  `[profile.NAME]` chosen with `--profile`, then the TOML config file, then
+  defaults scaled to the machine's RAM and CPUs. `memgate config init`,
+  `show` (with each value's source), `path` and `check`.
+- `memgate completions <bash|zsh|fish>`.
 - macOS (sysctl, libproc) and Linux (`/proc`) support.
 
 [0.1.0]: https://github.com/OWNER/memgate/releases/tag/v0.1.0

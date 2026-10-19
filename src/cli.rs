@@ -4,6 +4,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
+use clap_complete::Shell;
 
 use crate::config::Overrides;
 use crate::units::{parse_count, parse_secs, parse_size};
@@ -22,9 +23,30 @@ const AFTER_HELP: &str = "\
 Examples:
   memgate -- cargo build --release
   memgate run --max-gb 12 --jobs 2 -- cargo build --release
+  memgate run --profile release -- cargo build --release
   memgate run --exclusive -- cargo test --workspace
   memgate batch -j 2 commands.txt
-  memgate status --json";
+  memgate status --json
+  memgate config init && memgate config show
+
+Exit codes:
+  N      the command's own exit code
+  137    memgate killed the command (over --max-gb, or the machine fell under --floor-gb)
+  128+N  stopped by signal N (130 for Ctrl-C), while queued or running
+  127    the command was not found; 126: it could not be run
+  2      usage or configuration error
+  1      memgate itself failed (e.g. the state directory is unusable);
+         `batch`: a command failed or was not run";
+
+const RUN_AFTER_HELP: &str = "\
+Examples:
+  memgate run -- cargo test --workspace
+  memgate run --max-gb 12 --jobs 2 -- cargo build --release
+  memgate run --exclusive --retry 2 -- cargo bench
+  memgate -- make -j8                     (shorthand for `memgate run -- ...`)
+
+Exit code: the command's own, 137 if memgate killed it, 128+N after signal N,
+127/126 if it could not be started, 2 for usage or configuration errors.";
 
 #[derive(Debug, Parser)]
 #[command(
@@ -43,15 +65,35 @@ pub struct Cli {
 #[derive(Debug, Subcommand)]
 pub enum Cmd {
     /// Run one command under the gate (`memgate -- CMD` is shorthand)
+    #[command(after_help = RUN_AFTER_HELP)]
     Run(RunArgs),
     /// Run commands from a file (one per line, through `sh -c`), each under the gate
+    #[command(after_help = "\
+Examples:
+  memgate batch -j 2 jobs.txt
+  memgate batch --seq --keep-going jobs.txt
+  printf 'cargo build\\ncargo test\\n' | memgate batch -
+
+Exit code: 0 if every command succeeded, 1 if any failed or was not run,
+128+N after signal N, 2 for usage or configuration errors.")]
     Batch(BatchArgs),
     /// Show running and queued jobs, available memory and slots
     Status(StatusArgs),
+    /// Create, show and check the config file
+    Config(ConfigArgs),
+    /// Print a shell completion script
+    #[command(after_help = "\
+Examples:
+  memgate completions bash > ~/.local/share/bash-completion/completions/memgate
+  memgate completions zsh > \"${fpath[1]}/_memgate\"
+  memgate completions fish > ~/.config/fish/completions/memgate.fish")]
+    Completions(CompletionsArgs),
 }
 
+/// Options that are settings: they can also come from MEMGATE_* variables,
+/// a config profile, or the config file.
 #[derive(Debug, Clone, Default, Args)]
-pub struct GuardArgs {
+pub struct SettingsArgs {
     /// Kill the job when its process tree's RSS passes SIZE [default: 3/8 of RAM]
     #[arg(long, value_name = "SIZE", value_parser = parse_size)]
     pub max_gb: Option<u64>,
@@ -72,13 +114,9 @@ pub struct GuardArgs {
     #[arg(long, value_name = "N", value_parser = parse_count)]
     pub slots: Option<usize>,
 
-    /// Run alone: wait for running jobs to finish and hold off others until done
-    #[arg(long)]
-    pub exclusive: bool,
-
-    /// Re-queue the job up to N times if it is killed for machine memory pressure
-    #[arg(long, value_name = "N", default_value_t = 0)]
-    pub retry: u32,
+    /// Re-queue the job up to N times if it is killed for machine memory pressure [default: 0]
+    #[arg(long, value_name = "N")]
+    pub retry: Option<u32>,
 
     /// Set CARGO_BUILD_JOBS, even if already set [default: 1 per 4G of RAM, at most the CPU count, only if unset]
     #[arg(long, value_name = "N", value_parser = parse_count, conflicts_with = "no_env")]
@@ -100,12 +138,12 @@ pub struct GuardArgs {
     #[arg(long, value_name = "SECS", value_parser = parse_secs)]
     pub grace_secs: Option<f64>,
 
-    /// Print only errors and kill reasons
-    #[arg(short, long)]
-    pub quiet: bool,
+    /// Use the config file's [profile.NAME] settings [env: MEMGATE_PROFILE]
+    #[arg(long, value_name = "NAME")]
+    pub profile: Option<String>,
 }
 
-impl GuardArgs {
+impl SettingsArgs {
     pub fn overrides(&self) -> Overrides {
         Overrides {
             max: self.max_gb,
@@ -117,8 +155,24 @@ impl GuardArgs {
             grace_secs: self.grace_secs,
             jobs: self.jobs,
             test_threads: self.test_threads,
+            env: self.no_env.then_some(false),
+            retry: self.retry,
         }
     }
+}
+
+#[derive(Debug, Clone, Default, Args)]
+pub struct GuardArgs {
+    #[command(flatten)]
+    pub settings: SettingsArgs,
+
+    /// Run alone: wait for running jobs to finish and hold off others until done
+    #[arg(long)]
+    pub exclusive: bool,
+
+    /// Print only errors and kill reasons
+    #[arg(short, long)]
+    pub quiet: bool,
 }
 
 #[derive(Debug, Args)]
@@ -160,12 +214,60 @@ pub struct StatusArgs {
     pub json: bool,
 }
 
+#[derive(Debug, Args)]
+pub struct ConfigArgs {
+    #[command(subcommand)]
+    pub command: ConfigCmd,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ConfigCmd {
+    /// Write a commented config file with this machine's defaults
+    Init {
+        /// Replace an existing file
+        #[arg(long)]
+        force: bool,
+    },
+    /// Show the effective settings and where each one comes from
+    #[command(after_help = "\
+Sources, highest first: flag, env (MEMGATE_*), profile, file, default.
+
+Examples:
+  memgate config show
+  memgate config show --profile release
+  MEMGATE_SLOTS=1 memgate config show --json")]
+    Show {
+        #[command(flatten)]
+        settings: SettingsArgs,
+        /// Print JSON instead of text
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print the config file's path
+    Path,
+    /// Check a config file (default: the one in use) for errors
+    Check {
+        /// The file to check
+        #[arg(value_name = "FILE")]
+        file: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct CompletionsArgs {
+    /// The shell to generate completions for
+    #[arg(value_name = "SHELL")]
+    pub shell: Shell,
+}
+
 /// Turns the shorthand `memgate [OPTS] -- CMD` into `memgate run [OPTS] -- CMD`.
 pub fn normalize(mut args: Vec<OsString>) -> Vec<OsString> {
     const KEEP: &[&str] = &[
         "run",
         "batch",
         "status",
+        "config",
+        "completions",
         "help",
         "-h",
         "--help",
@@ -184,6 +286,7 @@ pub fn normalize(mut args: Vec<OsString>) -> Vec<OsString> {
 mod tests {
     use super::*;
     use crate::units::{GIB, MIB};
+    use clap::CommandFactory;
 
     fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
         let v: Vec<OsString> = args.iter().map(OsString::from).collect();
@@ -198,6 +301,11 @@ mod tests {
     }
 
     #[test]
+    fn cli_definition_is_consistent() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
     fn run_with_options_and_command() {
         let r = run(&[
             "memgate",
@@ -209,16 +317,31 @@ mod tests {
             "--exclusive",
             "--retry",
             "2",
+            "--profile",
+            "release",
             "--",
             "cargo",
             "build",
             "--release",
         ]);
-        assert_eq!(r.guard.max_gb, Some(12 * GIB));
-        assert_eq!(r.guard.floor_gb, Some(512 * MIB));
+        let s = &r.guard.settings;
+        assert_eq!(s.max_gb, Some(12 * GIB));
+        assert_eq!(s.floor_gb, Some(512 * MIB));
         assert!(r.guard.exclusive);
-        assert_eq!(r.guard.retry, 2);
+        assert_eq!(s.retry, Some(2));
+        assert_eq!(s.profile.as_deref(), Some("release"));
         assert_eq!(r.cmd, vec!["cargo", "build", "--release"]);
+        let o = s.overrides();
+        assert_eq!(o.max, Some(12 * GIB));
+        assert_eq!(o.env, None);
+        assert_eq!(
+            run(&["memgate", "--no-env", "x"])
+                .guard
+                .settings
+                .overrides()
+                .env,
+            Some(false)
+        );
     }
 
     #[test]
@@ -227,7 +350,7 @@ mod tests {
             "memgate", "run", "-q", "cargo", "test", "--max-gb", "1", "-q",
         ]);
         assert!(r.guard.quiet);
-        assert_eq!(r.guard.max_gb, None);
+        assert_eq!(r.guard.settings.max_gb, None);
         assert_eq!(r.cmd, vec!["cargo", "test", "--max-gb", "1", "-q"]);
     }
 
@@ -238,7 +361,7 @@ mod tests {
             vec!["make", "-j8"]
         );
         let r = run(&["memgate", "--slots", "1", "--", "true"]);
-        assert_eq!(r.guard.slots, Some(1));
+        assert_eq!(r.guard.settings.slots, Some(1));
         assert_eq!(run(&["memgate", "ls", "-l"]).cmd, vec!["ls", "-l"]);
     }
 
@@ -249,11 +372,13 @@ mod tests {
         assert!(parse(&["memgate", "run", "--max-gb", "lots", "--", "x"]).is_err());
         assert!(parse(&["memgate", "run", "--no-env", "--jobs", "2", "--", "x"]).is_err());
         assert!(parse(&["memgate", "batch", "--seq", "-j", "2"]).is_err());
+        assert!(parse(&["memgate", "completions", "tcsh"]).is_err());
+        assert!(parse(&["memgate", "config"]).is_err());
         assert!(parse(&["memgate"]).is_err(), "prints help");
     }
 
     #[test]
-    fn batch_and_status() {
+    fn batch_status_config_completions() {
         match parse(&[
             "memgate", "batch", "-j", "3", "-k", "--max-gb", "4", "list.txt",
         ])
@@ -263,7 +388,7 @@ mod tests {
             Cmd::Batch(b) => {
                 assert_eq!(b.parallel, Some(3));
                 assert!(b.keep_going && !b.seq);
-                assert_eq!(b.guard.max_gb, Some(4 * GIB));
+                assert_eq!(b.guard.settings.max_gb, Some(4 * GIB));
                 assert_eq!(b.file, Some(PathBuf::from("list.txt")));
             }
             other => panic!("{other:?}"),
@@ -276,6 +401,38 @@ mod tests {
             Cmd::Status(s) => assert!(s.json),
             other => panic!("{other:?}"),
         }
+        match parse(&["memgate", "config", "init", "--force"])
+            .unwrap()
+            .command
+        {
+            Cmd::Config(c) => assert!(matches!(c.command, ConfigCmd::Init { force: true })),
+            other => panic!("{other:?}"),
+        }
+        match parse(&[
+            "memgate",
+            "config",
+            "show",
+            "--profile",
+            "x",
+            "--slots",
+            "3",
+        ])
+        .unwrap()
+        .command
+        {
+            Cmd::Config(ConfigArgs {
+                command: ConfigCmd::Show { settings, json },
+            }) => {
+                assert_eq!(settings.profile.as_deref(), Some("x"));
+                assert_eq!(settings.slots, Some(3));
+                assert!(!json);
+            }
+            other => panic!("{other:?}"),
+        }
+        match parse(&["memgate", "completions", "zsh"]).unwrap().command {
+            Cmd::Completions(c) => assert_eq!(c.shell, Shell::Zsh),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
@@ -284,5 +441,6 @@ mod tests {
         assert_eq!(e.kind(), clap::error::ErrorKind::DisplayVersion);
         let e = parse(&["memgate", "--help"]).unwrap_err();
         assert_eq!(e.kind(), clap::error::ErrorKind::DisplayHelp);
+        assert!(e.to_string().contains("Exit codes:"));
     }
 }

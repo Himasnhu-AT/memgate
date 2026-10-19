@@ -13,6 +13,7 @@ macro_rules! note {
 mod batch;
 mod cli;
 mod config;
+mod config_cmd;
 mod job;
 mod ledger;
 mod signals;
@@ -22,9 +23,9 @@ mod terminal;
 mod tree;
 mod units;
 
-use clap::Parser;
+use clap::{CommandFactory, Parser};
 
-use crate::cli::{Cli, Cmd, GuardArgs, RunArgs};
+use crate::cli::{Cli, Cmd, RunArgs};
 use crate::config::Settings;
 use crate::job::{JobSpec, Killed};
 use crate::ledger::{State, Store};
@@ -43,6 +44,16 @@ fn main() {
         Cmd::Run(a) => run(a),
         Cmd::Batch(a) => batch::main(a),
         Cmd::Status(a) => status::main(a),
+        Cmd::Config(a) => config_cmd::main(a.command),
+        Cmd::Completions(a) => {
+            clap_complete::generate(
+                a.shell,
+                &mut Cli::command(),
+                "memgate",
+                &mut std::io::stdout(),
+            );
+            0
+        }
     };
     std::process::exit(code);
 }
@@ -67,18 +78,15 @@ pub(crate) fn is_nested(store: &Store) -> bool {
         .unwrap_or(false)
 }
 
-pub(crate) fn job_env(g: &GuardArgs, s: &Settings) -> Vec<(String, String)> {
-    if g.no_env {
-        Vec::new()
-    } else {
-        config::cargo_env(&|k| std::env::var_os(k).is_some(), s)
-    }
+pub(crate) fn job_env(s: &Settings) -> Vec<(String, String)> {
+    config::cargo_env(&|k| std::env::var_os(k).is_some(), s)
 }
 
 fn run(a: RunArgs) -> i32 {
     let quiet = a.guard.quiet;
-    let settings = match config::load(&a.guard.overrides(), quiet) {
-        Ok(s) => s,
+    let g = &a.guard.settings;
+    let settings = match config::load(&g.overrides(), g.profile.as_deref()) {
+        Ok(r) => r.settings,
         Err(e) => {
             note!("memgate: {e}");
             return 2;
@@ -92,13 +100,14 @@ fn run(a: RunArgs) -> i32 {
         }
     };
     signals::install();
+    let retry = settings.retry;
     let spec = JobSpec {
         label: job::label(&a.cmd),
-        env: job_env(&a.guard, &settings),
+        env: job_env(&settings),
         argv: a.cmd,
         settings,
         exclusive: a.guard.exclusive,
-        retry: a.guard.retry,
+        retry,
         quiet,
         interactive: terminal::is_interactive(),
         stdin_null: false,

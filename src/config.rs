@@ -1,11 +1,15 @@
-//! Settings: command-line flags, then `MEMGATE_*` environment variables, then
-//! the config file, then defaults derived from the machine's RAM and CPUs.
+//! Settings and where each one came from.
+//!
+//! Precedence: command-line flags, then `MEMGATE_*` environment variables,
+//! then the selected `[profile.NAME]` table of the config file, then the
+//! file's top level, then defaults derived from the machine's RAM and CPUs.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use crate::units::{parse_count, parse_secs, parse_size, GIB};
+use crate::units::{fmt_size, parse_count, parse_secs, parse_size, GIB};
 
 /// Values given on the command line. `None` means "not given".
 #[derive(Debug, Clone, Default)]
@@ -19,6 +23,8 @@ pub struct Overrides {
     pub grace_secs: Option<f64>,
     pub jobs: Option<usize>,
     pub test_threads: Option<usize>,
+    pub env: Option<bool>,
+    pub retry: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -42,6 +48,10 @@ pub struct Settings {
     pub settle: Duration,
     pub jobs: usize,
     pub test_threads: usize,
+    /// Set the cargo environment defaults for jobs.
+    pub env_defaults: bool,
+    /// Re-queues after a machine-pressure kill.
+    pub retry: u32,
     /// `--jobs` / `--test-threads` were given: override inherited variables.
     pub jobs_forced: bool,
     pub test_threads_forced: bool,
@@ -53,17 +63,44 @@ pub struct Machine {
     pub cpus: usize,
 }
 
-/// Keys allowed in the config file; each also has a `MEMGATE_<KEY>` variable.
-pub const FILE_KEYS: &[&str] = &[
-    "max_gb",
-    "floor_gb",
-    "start_gb",
-    "reserve_gb",
-    "slots",
-    "ramp_secs",
-    "grace_secs",
-    "jobs",
-    "test_threads",
+/// Settings the config file (and `MEMGATE_<KEY>`) may hold, with a short
+/// description used by `memgate config init`.
+pub const KEYS: &[(&str, &str)] = &[
+    (
+        "max_gb",
+        "Kill a job when its process tree's RSS passes this.",
+    ),
+    (
+        "floor_gb",
+        "When available memory drops under this, kill the newest job.",
+    ),
+    (
+        "start_gb",
+        "Start a job only when this much memory is available.",
+    ),
+    (
+        "reserve_gb",
+        "Memory a new job claims while ramping up (defaults to start_gb).",
+    ),
+    ("slots", "Guarded jobs allowed at once, machine-wide."),
+    ("ramp_secs", "Seconds a new job's reservation counts."),
+    (
+        "grace_secs",
+        "Seconds between SIGTERM and SIGKILL when stopping a job.",
+    ),
+    ("jobs", "CARGO_BUILD_JOBS for jobs, when not already set."),
+    (
+        "test_threads",
+        "RUST_TEST_THREADS and NEXTEST_TEST_THREADS, when not already set.",
+    ),
+    (
+        "env",
+        "Set CARGO_BUILD_JOBS, *_TEST_THREADS and CARGO_INCREMENTAL=0 when unset.",
+    ),
+    (
+        "retry",
+        "Re-queue a job up to this many times after a low-memory kill.",
+    ),
 ];
 
 impl Settings {
@@ -76,7 +113,7 @@ impl Settings {
         let start = (t * 0.25) as u64;
         Settings {
             max: (t * 0.375) as u64,
-            floor: ((t * 0.10) as u64).max(GIB.min(m.total / 4)),
+            floor: ((t * 0.10).round() as u64).max(GIB.min(m.total / 4)),
             start,
             reserve: start,
             slots: ((gb / 12.0) as usize).max(1),
@@ -86,60 +123,251 @@ impl Settings {
             settle: Duration::from_secs(3),
             jobs: ((gb / 4.0) as usize).clamp(1, cpus),
             test_threads: ((gb / 6.0) as usize).clamp(1, cpus),
+            env_defaults: true,
+            retry: 0,
             jobs_forced: false,
             test_threads_forced: false,
         }
     }
 }
 
-/// Looks up an environment variable.
-pub type Lookup<'a> = &'a dyn Fn(&str) -> Option<String>;
-
-struct Sources<'a> {
-    env: Lookup<'a>,
-    file: &'a BTreeMap<String, String>,
+/// Where a setting's value came from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Source {
+    Flag,
+    Env(String),
+    Profile(String),
+    File,
+    Default,
 }
 
-impl Sources<'_> {
-    /// The first of: the flag, `MEMGATE_<KEY>`, the file's `key`.
-    fn pick<T>(
-        &self,
-        flag: Option<T>,
-        key: &str,
-        parse: impl Fn(&str) -> Result<T, String>,
-    ) -> Result<Option<T>, String> {
-        if flag.is_some() {
-            return Ok(flag);
+impl fmt::Display for Source {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Source::Flag => write!(f, "flag"),
+            Source::Env(var) => write!(f, "env {var}"),
+            Source::Profile(p) => write!(f, "profile {p}"),
+            Source::File => write!(f, "file"),
+            Source::Default => write!(f, "default"),
         }
-        let var = format!("MEMGATE_{}", key.to_ascii_uppercase());
-        if let Some(v) = (self.env)(&var).filter(|v| !v.trim().is_empty()) {
-            return parse(&v).map(Some).map_err(|e| format!("{var}: {e}"));
-        }
-        if let Some(v) = self.file.get(key) {
-            return parse(v)
-                .map(Some)
-                .map_err(|e| format!("config file, `{key}`: {e}"));
-        }
-        Ok(None)
     }
 }
 
-fn secs(n: f64) -> Duration {
-    Duration::from_secs_f64(n)
+/// One table of the config file: key to value as text.
+pub type Layer = BTreeMap<String, String>;
+
+/// A parsed config file.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FileConfig {
+    pub base: Layer,
+    pub profiles: BTreeMap<String, Layer>,
 }
 
-/// Merges flags, environment, config file and defaults (in that order).
+/// Effective settings plus, for each key, its value as shown and its source.
+#[derive(Debug, Clone)]
+pub struct Resolved {
+    pub settings: Settings,
+    pub profile: Option<String>,
+    pub sources: Vec<(&'static str, String, Source)>,
+}
+
+impl Resolved {
+    #[cfg(test)]
+    pub fn source(&self, key: &str) -> Option<&Source> {
+        self.sources
+            .iter()
+            .find(|(k, _, _)| *k == key)
+            .map(|(_, _, s)| s)
+    }
+}
+
+/// Looks up an environment variable.
+pub type Lookup<'a> = &'a dyn Fn(&str) -> Option<String>;
+
+pub fn parse_bool(s: &str) -> Result<bool, String> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        _ => Err(format!("`{s}` is not true or false")),
+    }
+}
+
+fn parse_retry(s: &str) -> Result<u32, String> {
+    s.trim()
+        .parse()
+        .map_err(|_| format!("`{s}` is not a whole number"))
+}
+
+fn toml_scalar(key: &str, v: &toml::Value) -> Result<String, String> {
+    match v {
+        toml::Value::Integer(i) => Ok(i.to_string()),
+        toml::Value::Float(f) => Ok(f.to_string()),
+        toml::Value::String(s) => Ok(s.clone()),
+        toml::Value::Boolean(b) => Ok(b.to_string()),
+        _ => Err(format!("`{key}` must be a number, string or boolean")),
+    }
+}
+
+fn layer(table: &toml::Table, ctx: &str) -> Result<Layer, String> {
+    let mut out = Layer::new();
+    for (k, v) in table {
+        if !KEYS.iter().any(|(name, _)| name == k) {
+            return Err(format!("unknown key `{k}`{ctx}"));
+        }
+        out.insert(k.clone(), toml_scalar(k, v)?);
+    }
+    Ok(out)
+}
+
+/// Parses the config file's TOML. Unknown keys are errors naming the key.
+pub fn parse_file(text: &str) -> Result<FileConfig, String> {
+    let mut table: toml::Table = text.parse().map_err(|e: toml::de::Error| {
+        let msg = e.message().trim().to_string();
+        match e.span() {
+            Some(span) => format!(
+                "line {}: {msg}",
+                text[..span.start].matches('\n').count() + 1
+            ),
+            None => msg,
+        }
+    })?;
+    let mut cfg = FileConfig::default();
+    if let Some(p) = table.remove("profile") {
+        let toml::Value::Table(profiles) = p else {
+            return Err("`profile` must be a table of profiles, like [profile.release]".into());
+        };
+        for (name, body) in profiles {
+            let toml::Value::Table(body) = body else {
+                return Err(format!(
+                    "`profile.{name}` must be a table, like [profile.{name}]"
+                ));
+            };
+            cfg.profiles.insert(
+                name.clone(),
+                layer(&body, &format!(" in [profile.{name}]"))?,
+            );
+        }
+    }
+    cfg.base = layer(&table, "")?;
+    Ok(cfg)
+}
+
+struct Sources<'a> {
+    env: Lookup<'a>,
+    profile: Option<(&'a str, &'a Layer)>,
+    file: &'a Layer,
+    seen: Vec<(&'static str, String, Source)>,
+}
+
+impl Sources<'_> {
+    /// The first of: the flag, `MEMGATE_<KEY>`, the profile's key, the
+    /// file's key, the default. Records the value and its source.
+    fn pick<T>(
+        &mut self,
+        key: &'static str,
+        flag: Option<T>,
+        default: T,
+        parse: impl Fn(&str) -> Result<T, String>,
+        show: impl Fn(&T) -> String,
+    ) -> Result<T, String> {
+        let var = format!("MEMGATE_{}", key.to_ascii_uppercase());
+        let (value, source) = if let Some(v) = flag {
+            (v, Source::Flag)
+        } else if let Some(v) = (self.env)(&var).filter(|v| !v.trim().is_empty()) {
+            let parsed = parse(&v).map_err(|e| format!("{var}: {e}"))?;
+            (parsed, Source::Env(var))
+        } else if let Some((name, v)) = self
+            .profile
+            .and_then(|(name, l)| l.get(key).map(|v| (name, v)))
+        {
+            let parsed = parse(v).map_err(|e| format!("[profile.{name}] `{key}`: {e}"))?;
+            (parsed, Source::Profile(name.to_string()))
+        } else if let Some(v) = self.file.get(key) {
+            (parse(v).map_err(|e| format!("`{key}`: {e}"))?, Source::File)
+        } else {
+            (default, Source::Default)
+        };
+        self.seen.push((key, show(&value), source));
+        Ok(value)
+    }
+}
+
+fn size(b: &u64) -> String {
+    fmt_size(*b)
+}
+
+fn plain<T: ToString>(v: &T) -> String {
+    v.to_string()
+}
+
+fn secs_shown(s: &f64) -> String {
+    format!("{s}s")
+}
+
+/// Merges flags, environment, profile, config file and defaults.
 pub fn resolve(
     o: &Overrides,
     env: Lookup,
-    file: &BTreeMap<String, String>,
+    file: &FileConfig,
+    profile: Option<&str>,
     m: Machine,
-) -> Result<Settings, String> {
+) -> Result<Resolved, String> {
+    let profile_layer = match profile {
+        None => None,
+        Some(name) => match file.profiles.get(name) {
+            Some(l) => Some((name, l)),
+            None if file.profiles.is_empty() => {
+                return Err(format!(
+                    "unknown profile `{name}`: the config file defines no profiles"
+                ))
+            }
+            None => {
+                let names: Vec<&str> = file.profiles.keys().map(String::as_str).collect();
+                return Err(format!(
+                    "unknown profile `{name}` (defined: {})",
+                    names.join(", ")
+                ));
+            }
+        },
+    };
     let d = Settings::defaults(m);
-    let src = Sources { env, file };
-    let start = src
-        .pick(o.start, "start_gb", parse_size)?
-        .unwrap_or(d.start);
+    let mut src = Sources {
+        env,
+        profile: profile_layer,
+        file: &file.base,
+        seen: Vec::new(),
+    };
+    let max = src.pick("max_gb", o.max, d.max, parse_size, size)?;
+    let floor = src.pick("floor_gb", o.floor, d.floor, parse_size, size)?;
+    let start = src.pick("start_gb", o.start, d.start, parse_size, size)?;
+    // A job claims what it asked to have free unless told otherwise.
+    let reserve = src.pick("reserve_gb", o.reserve, start, parse_size, size)?;
+    let slots = src.pick("slots", o.slots, d.slots, parse_count, plain)?;
+    let ramp = src.pick(
+        "ramp_secs",
+        o.ramp_secs,
+        d.ramp.as_secs_f64(),
+        parse_secs,
+        secs_shown,
+    )?;
+    let grace = src.pick(
+        "grace_secs",
+        o.grace_secs,
+        d.grace.as_secs_f64(),
+        parse_secs,
+        secs_shown,
+    )?;
+    let jobs = src.pick("jobs", o.jobs, d.jobs, parse_count, plain)?;
+    let test_threads = src.pick(
+        "test_threads",
+        o.test_threads,
+        d.test_threads,
+        parse_count,
+        plain,
+    )?;
+    let env_defaults = src.pick("env", o.env, true, parse_bool, plain)?;
+    let retry = src.pick("retry", o.retry, 0, parse_retry, plain)?;
+
     let poll_ms = match env("MEMGATE_POLL_MS") {
         Some(v) => v
             .trim()
@@ -156,97 +384,117 @@ pub fn resolve(
         ),
         None => Duration::from_millis(poll_ms * 3),
     };
-    Ok(Settings {
-        max: src.pick(o.max, "max_gb", parse_size)?.unwrap_or(d.max),
-        floor: src
-            .pick(o.floor, "floor_gb", parse_size)?
-            .unwrap_or(d.floor),
-        start,
-        // A job claims what it asked to have free unless told otherwise.
-        reserve: src
-            .pick(o.reserve, "reserve_gb", parse_size)?
-            .unwrap_or(start),
-        slots: src.pick(o.slots, "slots", parse_count)?.unwrap_or(d.slots),
-        ramp: src
-            .pick(o.ramp_secs, "ramp_secs", parse_secs)?
-            .map_or(d.ramp, secs),
-        grace: src
-            .pick(o.grace_secs, "grace_secs", parse_secs)?
-            .map_or(d.grace, secs),
-        poll: Duration::from_millis(poll_ms),
-        settle,
-        jobs: src.pick(o.jobs, "jobs", parse_count)?.unwrap_or(d.jobs),
-        test_threads: src
-            .pick(o.test_threads, "test_threads", parse_count)?
-            .unwrap_or(d.test_threads),
-        jobs_forced: o.jobs.is_some(),
-        test_threads_forced: o.test_threads.is_some(),
+    Ok(Resolved {
+        settings: Settings {
+            max,
+            floor,
+            start,
+            reserve,
+            slots,
+            ramp: Duration::from_secs_f64(ramp),
+            grace: Duration::from_secs_f64(grace),
+            poll: Duration::from_millis(poll_ms),
+            settle,
+            jobs,
+            test_threads,
+            env_defaults,
+            retry,
+            jobs_forced: o.jobs.is_some(),
+            test_threads_forced: o.test_threads.is_some(),
+        },
+        profile: profile.map(String::from),
+        sources: src.seen,
     })
 }
 
-/// Parses the config file: flat `key = value` lines (a subset of TOML), `#`
-/// comments. Returns the values and warnings for lines it ignored.
-pub fn parse_file(text: &str) -> (BTreeMap<String, String>, Vec<String>) {
-    let mut map = BTreeMap::new();
-    let mut warnings = Vec::new();
-    for (i, raw) in text.lines().enumerate() {
-        let line = raw.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
-            continue;
-        }
-        let Some((k, v)) = line.split_once('=') else {
-            warnings.push(format!("line {}: expected `key = value`", i + 1));
-            continue;
-        };
-        let key = k.trim().to_string();
-        if !FILE_KEYS.contains(&key.as_str()) {
-            warnings.push(format!("line {}: unknown key `{key}`", i + 1));
-            continue;
-        }
-        let value = v.trim().trim_matches('"').trim_matches('\'').to_string();
-        map.insert(key, value);
+/// Places the config file is looked for, in order. The first is where
+/// `memgate config init` writes when none exists: on macOS
+/// `~/Library/Application Support/memgate/config.toml`, elsewhere
+/// `~/.config/memgate/config.toml`; `$XDG_CONFIG_HOME/memgate/config.toml`
+/// comes first when that variable is set, and `~/.config/memgate` is
+/// accepted on macOS too.
+pub fn candidates() -> Vec<PathBuf> {
+    let var = |k: &str| {
+        std::env::var_os(k)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
+    let mut out = Vec::new();
+    if let Some(x) = var("XDG_CONFIG_HOME") {
+        out.push(x.join("memgate/config.toml"));
     }
-    (map, warnings)
+    if let Some(home) = var("HOME") {
+        if cfg!(target_os = "macos") {
+            out.push(home.join("Library/Application Support/memgate/config.toml"));
+        }
+        out.push(home.join(".config/memgate/config.toml"));
+    }
+    out.dedup();
+    out
 }
 
-/// `$MEMGATE_CONFIG`, else `$XDG_CONFIG_HOME/memgate/config.toml`, else
-/// `~/.config/memgate/config.toml` (on macOS too, like most CLI tools).
+/// `$MEMGATE_CONFIG`, else the first candidate that exists, else the first
+/// candidate (where a new file would go).
 pub fn config_path() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("MEMGATE_CONFIG").filter(|p| !p.is_empty()) {
         return Some(PathBuf::from(p));
     }
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|p| !p.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
-    Some(base.join("memgate").join("config.toml"))
+    let c = candidates();
+    c.iter().find(|p| p.exists()).or(c.first()).cloned()
 }
 
-/// Settings for this process, from the real environment and config file.
-pub fn load(o: &Overrides, quiet: bool) -> Result<Settings, String> {
-    let mut file = BTreeMap::new();
-    if let Some(path) = config_path() {
-        if let Ok(text) = std::fs::read_to_string(&path) {
-            let (map, warnings) = parse_file(&text);
-            if !quiet {
-                for w in warnings {
-                    note!("memgate: {}: {w}", path.display());
-                }
-            }
-            file = map;
+/// Reads and parses the config file, if there is one.
+pub fn read_file() -> Result<(Option<PathBuf>, FileConfig), String> {
+    let Some(path) = config_path() else {
+        return Ok((None, FileConfig::default()));
+    };
+    match std::fs::read_to_string(&path) {
+        Ok(text) => {
+            let cfg = parse_file(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+            Ok((Some(path), cfg))
         }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Ok((Some(path), FileConfig::default()))
+        }
+        Err(e) => Err(format!("cannot read {}: {e}", path.display())),
     }
-    let machine = Machine {
+}
+
+pub fn machine() -> Machine {
+    Machine {
         total: crate::sys::total_memory(),
         cpus: crate::sys::cpus(),
-    };
-    resolve(o, &|k| std::env::var(k).ok(), &file, machine)
+    }
+}
+
+/// Settings for this process: flags, the real environment, the config file.
+/// `profile` is the `--profile` flag; `MEMGATE_PROFILE` is used if it is unset.
+pub fn load(o: &Overrides, profile: Option<&str>) -> Result<Resolved, String> {
+    let (path, file) = read_file()?;
+    let env_profile = std::env::var("MEMGATE_PROFILE")
+        .ok()
+        .filter(|p| !p.is_empty());
+    let profile = profile.map(String::from).or(env_profile);
+    resolve(
+        o,
+        &|k| std::env::var(k).ok(),
+        &file,
+        profile.as_deref(),
+        machine(),
+    )
+    .map_err(|e| match (&path, e.starts_with("MEMGATE_")) {
+        (Some(p), false) => format!("{}: {e}", p.display()),
+        _ => e,
+    })
 }
 
 /// Environment defaults for cargo and test runners. Variables already set are
 /// left alone unless the matching flag was given explicitly.
 pub fn cargo_env(is_set: &dyn Fn(&str) -> bool, s: &Settings) -> Vec<(String, String)> {
     let mut out = Vec::new();
+    if !s.env_defaults {
+        return out;
+    }
     let mut put = |key: &str, value: String, force: bool| {
         if force || !is_set(key) {
             out.push((key.to_string(), value));
@@ -259,6 +507,55 @@ pub fn cargo_env(is_set: &dyn Fn(&str) -> bool, s: &Settings) -> Vec<(String, St
     put("NEXTEST_TEST_THREADS", tt, s.test_threads_forced);
     // Incremental artifacts cost memory and disk and rarely help a guarded build.
     put("CARGO_INCREMENTAL", "0".to_string(), false);
+    out
+}
+
+/// A size in GB as a config value: `9`, `2.4`.
+fn gb_value(bytes: u64) -> String {
+    let s = format!("{:.1}", bytes as f64 / GIB as f64);
+    s.strip_suffix(".0").map(String::from).unwrap_or(s)
+}
+
+/// The commented file `memgate config init` writes, with this machine's defaults.
+pub fn default_file(m: Machine) -> String {
+    let d = Settings::defaults(m);
+    let values: BTreeMap<&str, String> = [
+        ("max_gb", gb_value(d.max)),
+        ("floor_gb", gb_value(d.floor)),
+        ("start_gb", gb_value(d.start)),
+        ("reserve_gb", gb_value(d.reserve)),
+        ("slots", d.slots.to_string()),
+        ("ramp_secs", d.ramp.as_secs().to_string()),
+        ("grace_secs", d.grace.as_secs().to_string()),
+        ("jobs", d.jobs.to_string()),
+        ("test_threads", d.test_threads.to_string()),
+        ("env", "true".to_string()),
+        ("retry", "0".to_string()),
+    ]
+    .into_iter()
+    .collect();
+    let mut out = format!(
+        "# memgate configuration. Uncomment a line to change a setting.\n\
+         #\n\
+         # Precedence: command-line flags > MEMGATE_* environment variables\n\
+         #   > the selected [profile.NAME] > the settings at the top of this file > defaults.\n\
+         # Sizes are in GB; a string may give a unit instead: 2.5, \"512M\", \"12G\".\n\
+         # The values shown are the defaults for this machine ({} RAM, {} CPUs).\n\
+         # Check the file with `memgate config check`.\n",
+        fmt_size(m.total),
+        m.cpus
+    );
+    for (key, help) in KEYS {
+        out.push_str(&format!("\n# {help}\n# {key} = {}\n", values[key]));
+    }
+    out.push_str(
+        "\n# Profiles override the settings above; pick one with\n\
+         # `memgate run --profile release -- cargo build --release` or MEMGATE_PROFILE.\n\
+         #\n\
+         # [profile.release]\n\
+         # max_gb = 12\n\
+         # jobs = 2\n",
+    );
     out
 }
 
@@ -275,6 +572,10 @@ mod tests {
         None
     }
 
+    fn file(text: &str) -> FileConfig {
+        parse_file(text).unwrap()
+    }
+
     #[test]
     fn defaults_scale_with_ram() {
         let d = Settings::defaults(MAC24);
@@ -285,6 +586,7 @@ mod tests {
         assert_eq!(d.slots, 2);
         assert_eq!(d.jobs, 6);
         assert_eq!(d.test_threads, 4);
+        assert!(d.env_defaults);
 
         let small = Settings::defaults(Machine {
             total: 8 * GIB,
@@ -303,8 +605,11 @@ mod tests {
     }
 
     #[test]
-    fn precedence_flag_env_file_default() {
-        let file = parse_file("max_gb = 5\nslots = 3\nfloor_gb = \"1G\"\n").0;
+    fn precedence_flag_env_profile_file_default() {
+        let f = file(
+            "max_gb = 5\nslots = 3\nfloor_gb = \"1G\"\njobs = 4\n\
+             [profile.release]\nmax_gb = 12\njobs = 2\nretry = 1\n",
+        );
         let env = |k: &str| match k {
             "MEMGATE_MAX_GB" => Some("7".to_string()),
             "MEMGATE_START_GB" => Some("512M".to_string()),
@@ -314,48 +619,161 @@ mod tests {
             max: Some(11 * GIB),
             ..Default::default()
         };
-        let s = resolve(&flags, &env, &file, MAC24).unwrap();
-        assert_eq!(s.max, 11 * GIB, "flag beats env and file");
+        let r = resolve(&flags, &env, &f, Some("release"), MAC24).unwrap();
+        let s = &r.settings;
+        assert_eq!(s.max, 11 * GIB, "flag beats env");
+        assert_eq!(r.source("max_gb"), Some(&Source::Flag));
         assert_eq!(s.start, 512 << 20, "env beats default");
+        assert_eq!(
+            r.source("start_gb"),
+            Some(&Source::Env("MEMGATE_START_GB".into()))
+        );
         assert_eq!(s.reserve, 512 << 20, "reserve follows start");
+        assert_eq!(s.jobs, 2, "profile beats file");
+        assert_eq!(r.source("jobs"), Some(&Source::Profile("release".into())));
+        assert_eq!(s.retry, 1);
         assert_eq!(s.slots, 3, "file beats default");
+        assert_eq!(r.source("slots"), Some(&Source::File));
         assert_eq!(s.floor, GIB);
-        assert_eq!(s.jobs, 6, "default");
+        assert_eq!(s.test_threads, 4);
+        assert_eq!(r.source("test_threads"), Some(&Source::Default));
+        assert_eq!(r.sources.len(), KEYS.len(), "every key is reported");
 
-        let s = resolve(&Overrides::default(), &env, &file, MAC24).unwrap();
-        assert_eq!(s.max, 7 * GIB, "env beats file");
+        let r = resolve(&Overrides::default(), &env, &f, Some("release"), MAC24).unwrap();
+        assert_eq!(r.settings.max, 7 * GIB, "env beats profile");
 
-        let s = resolve(&Overrides::default(), &no_env, &file, MAC24).unwrap();
-        assert_eq!(s.max, 5 * GIB, "file beats default");
+        let r = resolve(&Overrides::default(), &no_env, &f, Some("release"), MAC24).unwrap();
+        assert_eq!(r.settings.max, 12 * GIB, "profile beats file");
+
+        let r = resolve(&Overrides::default(), &no_env, &f, None, MAC24).unwrap();
+        assert_eq!(r.settings.max, 5 * GIB, "file beats default");
+        assert_eq!(r.settings.jobs, 4);
+    }
+
+    #[test]
+    fn unknown_profiles_and_keys_are_errors() {
+        let f = file("[profile.release]\njobs = 2\n");
+        let err = resolve(&Overrides::default(), &no_env, &f, Some("fast"), MAC24).unwrap_err();
+        assert!(
+            err.contains("unknown profile `fast`") && err.contains("release"),
+            "{err}"
+        );
+        let err = resolve(
+            &Overrides::default(),
+            &no_env,
+            &FileConfig::default(),
+            Some("x"),
+            MAC24,
+        )
+        .unwrap_err();
+        assert!(err.contains("defines no profiles"), "{err}");
+
+        let err = parse_file("max_gb = 5\nmax_gbb = 6\n").unwrap_err();
+        assert_eq!(err, "unknown key `max_gbb`");
+        let err = parse_file("[profile.release]\njobz = 2\n").unwrap_err();
+        assert_eq!(err, "unknown key `jobz` in [profile.release]");
+        let err = parse_file("[other]\nx = 1\n").unwrap_err();
+        assert!(err.contains("unknown key `other`"), "{err}");
+        let err = parse_file("slots = [1, 2]\n").unwrap_err();
+        assert!(err.contains("`slots` must be"), "{err}");
+        let err = parse_file("slots = \n").unwrap_err();
+        assert!(err.starts_with("line 1:"), "{err}");
+        assert!(!err.contains('\n'), "one line: {err}");
     }
 
     #[test]
     fn bad_values_name_their_source() {
         let env = |k: &str| (k == "MEMGATE_SLOTS").then(|| "0".to_string());
-        let err = resolve(&Overrides::default(), &env, &BTreeMap::new(), MAC24).unwrap_err();
+        let err = resolve(
+            &Overrides::default(),
+            &env,
+            &FileConfig::default(),
+            None,
+            MAC24,
+        )
+        .unwrap_err();
         assert!(err.contains("MEMGATE_SLOTS"), "{err}");
-        let file = parse_file("max_gb = huge").0;
-        let err = resolve(&Overrides::default(), &no_env, &file, MAC24).unwrap_err();
-        assert!(err.contains("config file"), "{err}");
+        let err = resolve(
+            &Overrides::default(),
+            &no_env,
+            &file("max_gb = \"huge\""),
+            None,
+            MAC24,
+        )
+        .unwrap_err();
+        assert!(err.contains("`max_gb`"), "{err}");
+        let f = file("[profile.p]\nenv = \"maybe\"\n");
+        let err = resolve(&Overrides::default(), &no_env, &f, Some("p"), MAC24).unwrap_err();
+        assert!(err.contains("[profile.p] `env`"), "{err}");
+    }
+
+    #[test]
+    fn value_types() {
+        let f =
+            file("max_gb = 2.5\nfloor_gb = \"512M\"\nenv = false\nretry = 2\ngrace_secs = 0.5\n");
+        let r = resolve(&Overrides::default(), &no_env, &f, None, MAC24).unwrap();
+        assert_eq!(r.settings.max, 5 * GIB / 2);
+        assert_eq!(r.settings.floor, 512 << 20);
+        assert!(!r.settings.env_defaults);
+        assert_eq!(r.settings.retry, 2);
+        assert_eq!(r.settings.grace, Duration::from_millis(500));
+        let env = |k: &str| (k == "MEMGATE_ENV").then(|| "on".to_string());
+        let r = resolve(&Overrides::default(), &env, &f, None, MAC24).unwrap();
+        assert!(r.settings.env_defaults);
     }
 
     #[test]
     fn hidden_timing_knobs() {
         let env = |k: &str| (k == "MEMGATE_POLL_MS").then(|| "50".to_string());
-        let s = resolve(&Overrides::default(), &env, &BTreeMap::new(), MAC24).unwrap();
-        assert_eq!(s.poll, Duration::from_millis(50));
-        assert_eq!(s.settle, Duration::from_millis(150));
+        let r = resolve(
+            &Overrides::default(),
+            &env,
+            &FileConfig::default(),
+            None,
+            MAC24,
+        )
+        .unwrap();
+        assert_eq!(r.settings.poll, Duration::from_millis(50));
+        assert_eq!(r.settings.settle, Duration::from_millis(150));
     }
 
     #[test]
-    fn config_file_parsing() {
-        let (map, warnings) = parse_file(
-            "# memgate\nmax_gb = 12   # fat LTO\n\n[section]\nnope = 1\njobs=2\ngarbage\n",
+    fn default_file_is_valid_commented_or_not() {
+        let text = default_file(MAC24);
+        assert_eq!(
+            parse_file(&text).unwrap(),
+            FileConfig::default(),
+            "all commented out"
         );
-        assert_eq!(map.get("max_gb").map(String::as_str), Some("12"));
-        assert_eq!(map.get("jobs").map(String::as_str), Some("2"));
-        assert_eq!(map.len(), 2);
-        assert_eq!(warnings.len(), 3, "{warnings:?}");
+        let uncommented: String = text
+            .lines()
+            .map(|l| {
+                let body = l.strip_prefix("# ").unwrap_or(l);
+                if body.contains(" = ") || body.starts_with("[profile") {
+                    body.to_string()
+                } else {
+                    l.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let f = parse_file(&uncommented).unwrap();
+        assert_eq!(f.base.len(), KEYS.len());
+        assert_eq!(f.base["max_gb"], "9");
+        assert_eq!(f.profiles["release"]["max_gb"], "12");
+        let r = resolve(&Overrides::default(), &no_env, &f, None, MAC24).unwrap();
+        assert_eq!(
+            r.settings,
+            resolve(
+                &Overrides::default(),
+                &no_env,
+                &FileConfig::default(),
+                None,
+                MAC24
+            )
+            .unwrap()
+            .settings
+        );
     }
 
     #[test]
@@ -366,15 +784,20 @@ mod tests {
         assert!(none_set.contains(&("NEXTEST_TEST_THREADS".into(), "4".into())));
         assert!(none_set.contains(&("CARGO_INCREMENTAL".into(), "0".into())));
 
-        let all_set = cargo_env(&|_| true, &s);
-        assert!(all_set.is_empty());
+        assert!(cargo_env(&|_| true, &s).is_empty());
 
         let forced = Settings {
             jobs: 2,
             jobs_forced: true,
-            ..s
+            ..s.clone()
         };
         let v = cargo_env(&|_| true, &forced);
         assert_eq!(v, vec![("CARGO_BUILD_JOBS".to_string(), "2".to_string())]);
+
+        let off = Settings {
+            env_defaults: false,
+            ..s
+        };
+        assert!(cargo_env(&|_| false, &off).is_empty());
     }
 }

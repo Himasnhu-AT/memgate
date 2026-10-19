@@ -179,33 +179,98 @@ queued:
 | `--start-gb SIZE` | `MEMGATE_START_GB` | `start_gb` | 1/4 of RAM |
 | `--reserve-gb SIZE` | `MEMGATE_RESERVE_GB` | `reserve_gb` | same as start |
 | `--slots N` | `MEMGATE_SLOTS` | `slots` | 1 per 12 GB of RAM, at least 1 |
-| `--ramp-secs SECS` | `MEMGATE_RAMP_SECS` | `ramp_secs` | 60 |
-| `--grace-secs SECS` | `MEMGATE_GRACE_SECS` | `grace_secs` | 5 |
+| `--retry N` | `MEMGATE_RETRY` | `retry` | 0 |
 | `--jobs N` | `MEMGATE_JOBS` | `jobs` | 1 per 4 GB of RAM, at most the CPU count |
 | `--test-threads N` | `MEMGATE_TEST_THREADS` | `test_threads` | 1 per 6 GB of RAM, at most the CPU count |
+| `--no-env` | `MEMGATE_ENV=false` | `env = false` | cargo defaults on |
+| `--ramp-secs SECS` | `MEMGATE_RAMP_SECS` | `ramp_secs` | 60 |
+| `--grace-secs SECS` | `MEMGATE_GRACE_SECS` | `grace_secs` | 5 |
+| `--profile NAME` | `MEMGATE_PROFILE` | `[profile.NAME]` | none |
 
 Sizes are in GB unless they have a unit: `9`, `2.5`, `512M`, `12G`
 (binary units: 1G = 1024M). On a 24 GB machine the defaults are a 9 GB cap,
 a 2.4 GB floor, 6 GB to start, 2 slots, 6 build jobs and 4 test threads.
 
-Flags win over environment variables, which win over the config file,
-which wins over the defaults. The config file is
-`$MEMGATE_CONFIG`, or else `$XDG_CONFIG_HOME/memgate/config.toml`, or else
-`~/.config/memgate/config.toml`. It holds flat `key = value` lines:
+Run-only flags: `--exclusive` and `-q/--quiet` (only errors and kill
+reasons are printed).
+
+### Precedence
+
+flags > `MEMGATE_*` environment variables > the selected profile > the
+config file's top level > defaults derived from the machine's RAM and CPUs.
+
+### The config file
+
+A TOML file, looked for in this order:
+
+1. `$MEMGATE_CONFIG`, if set
+2. `$XDG_CONFIG_HOME/memgate/config.toml`, if that variable is set
+3. macOS: `~/Library/Application Support/memgate/config.toml`
+4. `~/.config/memgate/config.toml` (accepted on macOS too)
+
+The first file that exists is used. `memgate config init` writes a
+commented file with this machine's defaults to the first location.
 
 ```toml
-# ~/.config/memgate/config.toml
 slots = 2
 max_gb = 9
 floor_gb = 2.5
-start_gb = 6
+start_gb = "6G"           # numbers are GB; strings may carry a unit
+env = true                # set the cargo defaults for jobs
+
+# memgate run --profile release -- cargo build --release
+[profile.release]
+max_gb = 12
+jobs = 2
+
+[profile.tests]
+test_threads = 2
+retry = 1
 ```
 
-Other flags: `--exclusive`, `--retry N`, `--no-env`, `-q/--quiet` (only
-errors and kill reasons are printed).
+Unknown keys, unknown profiles and bad values are errors that name the key
+and stop the job before it starts, so a typo doesn't silently drop a limit.
+
+```sh
+memgate config init               # write a commented default file (--force to replace)
+memgate config path               # which file is in use
+memgate config check [FILE]       # validate syntax, keys, values and every profile
+memgate config show               # effective settings and where each came from
+memgate config show --profile release --json
+```
+
+```text
+$ MEMGATE_SLOTS=1 memgate config show --profile release
+config file: ~/Library/Application Support/memgate/config.toml
+profile:     release
+
+max_gb        12.00 GB   profile release
+floor_gb      2.40 GB    default
+start_gb      6.00 GB    default
+reserve_gb    6.00 GB    default
+slots         1          env MEMGATE_SLOTS
+ramp_secs     60s        default
+grace_secs    5s         default
+jobs          2          profile release
+test_threads  4          default
+env           true       default
+retry         0          default
+```
 
 Since every job compares against its own settings, give all callers the
 same `slots` (the config file is the easy way).
+
+## Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| the command's | the command ran and exited on its own |
+| 137 | memgate killed the command: over `--max-gb`, or the machine fell under `--floor-gb` |
+| 128+N | stopped by signal N (130 for Ctrl-C), while queued or running |
+| 127 | the command was not found |
+| 126 | the command could not be run |
+| 2 | usage or configuration error (including `config check` finding a problem) |
+| 1 | memgate itself failed (for example the state directory is unusable); `batch`: a command failed or was not run; `config init`: the file exists |
 
 ## How the coordination works
 

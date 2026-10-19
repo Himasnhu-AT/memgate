@@ -724,41 +724,261 @@ fn nested_memgate_does_not_take_a_second_slot() {
 #[test]
 fn config_file_and_env_precedence() {
     let env = Env::new();
-    fs::write(env.path("config.toml"), "slots = 3\nmax_gb = 20M\n").unwrap();
-    let with_config = |c: &mut Command| {
-        c.env("MEMGATE_CONFIG", env.path("config.toml"));
-    };
-    let mut c = env.memgate();
-    with_config(&mut c);
-    let v: Value =
-        serde_json::from_slice(&c.args(["status", "--json"]).output().unwrap().stdout).unwrap();
-    assert_eq!(v["settings"]["slots"], 3);
-
-    let mut c = env.memgate();
-    with_config(&mut c);
-    let v: Value = serde_json::from_slice(
-        &c.env("MEMGATE_SLOTS", "5")
-            .args(["status", "--json"])
-            .output()
-            .unwrap()
-            .stdout,
+    let cfg = env.path("config.toml");
+    fs::write(
+        &cfg,
+        "slots = 3\nmax_gb = \"20M\"\n[profile.big]\nmax_gb = 1\nslots = 4\n",
     )
     .unwrap();
-    assert_eq!(v["settings"]["slots"], 5, "env beats the file");
+    let memgate = || {
+        let mut c = env.memgate();
+        c.env("MEMGATE_CONFIG", &cfg);
+        c
+    };
+    let json =
+        |c: &mut Command| -> Value { serde_json::from_slice(&c.output().unwrap().stdout).unwrap() };
+    assert_eq!(
+        json(memgate().args(["status", "--json"]))["settings"]["slots"],
+        3
+    );
+    assert_eq!(
+        json(
+            memgate()
+                .env("MEMGATE_SLOTS", "5")
+                .args(["status", "--json"])
+        )["settings"]["slots"],
+        5,
+        "env beats the file"
+    );
 
-    // The file's 20 MB cap applies; a flag raises it.
-    let mut c = env.memgate();
-    with_config(&mut c);
-    let out = c
+    // The file's 20 MB cap applies; the profile or a flag raises it.
+    let out = memgate()
         .args(["run", "--", &alloc(), "64", "30"])
         .output()
         .unwrap();
     assert_eq!(code(&out), 137);
-    let mut c = env.memgate();
-    with_config(&mut c);
-    let out = c
-        .args(["run", "--max-gb", "1G", "--", &alloc(), "8", "0"])
+    let out = memgate()
+        .args(["run", "--profile", "big", "--", &alloc(), "40", "0"])
         .output()
         .unwrap();
     assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let out = memgate()
+        .env("MEMGATE_PROFILE", "big")
+        .args(["run", "--", &alloc(), "40", "0"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        code(&out),
+        0,
+        "MEMGATE_PROFILE selects it too: {}",
+        stderr(&out)
+    );
+    let out = memgate()
+        .args(["run", "--max-gb", "1G", "--", &alloc(), "40", "0"])
+        .output()
+        .unwrap();
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+
+    let out = memgate()
+        .args(["run", "--profile", "nope", "--", "true"])
+        .output()
+        .unwrap();
+    assert_eq!(code(&out), 2);
+    assert!(
+        stderr(&out).contains("unknown profile `nope` (defined: big)"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn config_show_reports_sources() {
+    let env = Env::new();
+    let cfg = env.path("config.toml");
+    fs::write(&cfg, "slots = 3\njobs = 4\n[profile.release]\njobs = 2\n").unwrap();
+    let out = env
+        .memgate()
+        .env("MEMGATE_CONFIG", &cfg)
+        .env("MEMGATE_FLOOR_GB", "2")
+        .args([
+            "config",
+            "show",
+            "--json",
+            "--profile",
+            "release",
+            "--max-gb",
+            "11",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let src = |k: &str| v["settings"][k]["source"].as_str().unwrap().to_string();
+    assert_eq!(src("max_gb"), "flag");
+    assert_eq!(src("floor_gb"), "env MEMGATE_FLOOR_GB");
+    assert_eq!(src("jobs"), "profile release");
+    assert_eq!(src("slots"), "file");
+    assert_eq!(src("test_threads"), "default");
+    assert_eq!(v["settings"]["max_gb"]["value"], "11.00 GB");
+    assert_eq!(v["profile"], "release");
+    assert_eq!(v["config_file_exists"], true);
+
+    let out = env
+        .memgate()
+        .env("MEMGATE_CONFIG", &cfg)
+        .args(["config", "show"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        text.lines()
+            .any(|l| l.starts_with("slots") && l.ends_with("file")),
+        "{text}"
+    );
+}
+
+#[test]
+fn config_init_does_not_overwrite() {
+    let env = Env::new();
+    let cfg = env.path("conf/memgate.toml");
+    let init = |force: bool| {
+        let mut c = env.memgate();
+        c.env("MEMGATE_CONFIG", &cfg).args(["config", "init"]);
+        if force {
+            c.arg("--force");
+        }
+        c.output().unwrap()
+    };
+    let out = init(false);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        cfg.display().to_string()
+    );
+    let written = fs::read_to_string(&cfg).unwrap();
+    assert!(
+        written.contains("# max_gb = 24"),
+        "64 GB fake RAM gives a 24 GB cap:\n{written}"
+    );
+    assert!(written.contains("[profile.release]"));
+
+    fs::write(&cfg, "slots = 1\n").unwrap();
+    let out = init(false);
+    assert_eq!(code(&out), 1);
+    assert!(
+        stderr(&out).contains("already exists; use --force"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(
+        fs::read_to_string(&cfg).unwrap(),
+        "slots = 1\n",
+        "untouched"
+    );
+    assert_eq!(code(&init(true)), 0);
+    assert_eq!(fs::read_to_string(&cfg).unwrap(), written);
+
+    let out = env
+        .memgate()
+        .env("MEMGATE_CONFIG", &cfg)
+        .args(["config", "check"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        code(&out),
+        0,
+        "the generated file is valid: {}",
+        stderr(&out)
+    );
+    let out = env
+        .memgate()
+        .env("MEMGATE_CONFIG", &cfg)
+        .args(["config", "path"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        cfg.display().to_string()
+    );
+}
+
+#[test]
+fn config_check_names_unknown_keys() {
+    let env = Env::new();
+    let bad = env.path("bad.toml");
+    fs::write(&bad, "slots = 2\n[profile.release]\nmax_gbs = 12\n").unwrap();
+    let out = env.run(&["config", "check", bad.to_str().unwrap()]);
+    assert_eq!(code(&out), 2);
+    let err = stderr(&out);
+    assert!(
+        err.contains("unknown key `max_gbs` in [profile.release]"),
+        "{err}"
+    );
+    assert_eq!(err.trim().lines().count(), 1, "one line: {err}");
+
+    fs::write(&bad, "slots = 0\n").unwrap();
+    let out = env.run(&["config", "check", bad.to_str().unwrap()]);
+    assert_eq!(code(&out), 2);
+    assert!(stderr(&out).contains("`slots`"), "{}", stderr(&out));
+
+    // A broken config file stops jobs with the same one-line error, not a panic.
+    fs::write(&bad, "slotz = 2\n").unwrap();
+    let out = env
+        .memgate()
+        .env("MEMGATE_CONFIG", &bad)
+        .args(["run", "--", "true"])
+        .output()
+        .unwrap();
+    assert_eq!(code(&out), 2);
+    let err = stderr(&out);
+    assert!(
+        err.starts_with("memgate: ") && err.contains("unknown key `slotz`"),
+        "{err}"
+    );
+    assert_eq!(err.trim().lines().count(), 1, "{err}");
+
+    let good = env.path("good.toml");
+    fs::write(
+        &good,
+        "slots = 2\nmax_gb = \"12G\"\nenv = false\n[profile.release]\njobs = 2\n",
+    )
+    .unwrap();
+    let out = env.run(&["config", "check", good.to_str().unwrap()]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("ok (3 setting(s), 1 profile(s))"));
+}
+
+#[test]
+fn completions_for_each_shell() {
+    let env = Env::new();
+    for shell in ["bash", "zsh", "fish"] {
+        let out = env.run(&["completions", shell]);
+        assert_eq!(code(&out), 0);
+        let script = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            script.contains("memgate") && script.contains("max-gb"),
+            "{shell}"
+        );
+    }
+    assert_eq!(code(&env.run(&["completions", "tcsh"])), 2);
+}
+
+#[test]
+fn version_and_help() {
+    let env = Env::new();
+    let out = env.run(&["--version"]);
+    assert_eq!(code(&out), 0);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        format!("memgate {}", env!("CARGO_PKG_VERSION"))
+    );
+    let out = env.run(&["--help"]);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Exit codes:"));
+    let out = env.run(&["run", "--max-gb", "lots", "--", "true"]);
+    assert_eq!(code(&out), 2);
+    assert!(
+        stderr(&out).contains("`lots` is not a size"),
+        "{}",
+        stderr(&out)
+    );
 }

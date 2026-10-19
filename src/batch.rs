@@ -37,8 +37,9 @@ fn read_input(a: &BatchArgs) -> Result<String, String> {
 
 pub fn main(a: BatchArgs) -> i32 {
     let quiet = a.guard.quiet;
-    let settings = match config::load(&a.guard.overrides(), quiet) {
-        Ok(s) => s,
+    let g = &a.guard.settings;
+    let settings = match config::load(&g.overrides(), g.profile.as_deref()) {
+        Ok(r) => r.settings,
         Err(e) => {
             note!("memgate: {e}");
             return 2;
@@ -66,7 +67,7 @@ pub fn main(a: BatchArgs) -> i32 {
     };
     signals::install();
     let gated = !crate::is_nested(&store);
-    let env = crate::job_env(&a.guard, &settings);
+    let env = crate::job_env(&settings);
     let workers = if a.seq {
         1
     } else {
@@ -95,7 +96,7 @@ pub fn main(a: BatchArgs) -> i32 {
                     label: line.clone(),
                     settings: settings.clone(),
                     exclusive: a.guard.exclusive,
-                    retry: a.guard.retry,
+                    retry: settings.retry,
                     env: env.clone(),
                     quiet,
                     interactive: false,

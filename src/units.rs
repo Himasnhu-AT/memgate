@@ -14,6 +14,9 @@ pub fn parse_size(s: &str) -> Result<u64, String> {
         .find(|c: char| !(c.is_ascii_digit() || c == '.'))
         .unwrap_or(lower.len());
     let (num, unit) = lower.split_at(split);
+    if num.is_empty() {
+        return Err(format!("`{s}` is not a size (examples: 9, 2.5, 512M, 12G)"));
+    }
     let mult = match unit.trim() {
         "" | "g" | "gb" | "gib" => GIB as f64,
         "k" | "kb" | "kib" => 1024.0,
