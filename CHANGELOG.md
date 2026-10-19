@@ -40,6 +40,7 @@ First release.
   defaults scaled to the machine's RAM and CPUs. `memgate config init`,
   `show` (with each value's source), `path` and `check`.
 - `memgate completions <bash|zsh|fish>`.
+- Release workflow building macOS (arm64, x86_64) and Linux x86_64 binaries.
 - macOS (sysctl, libproc) and Linux (`/proc`) support.
 
 [0.1.0]: https://github.com/OWNER/memgate/releases/tag/v0.1.0

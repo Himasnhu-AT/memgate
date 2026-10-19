@@ -38,11 +38,37 @@ ledger file, with no daemon:
 
 ## Install
 
+macOS and Linux are supported.
+
+From crates.io (needs Rust 1.85 or later):
+
 ```sh
 cargo install memgate
 ```
 
-macOS and Linux are supported.
+Prebuilt binaries for macOS (Apple silicon and Intel) and Linux x86_64 are
+attached to each [GitHub release](https://github.com/OWNER/memgate/releases):
+
+```sh
+tar -xzf memgate-v0.1.0-aarch64-apple-darwin.tar.gz
+install -m 755 memgate-v0.1.0-aarch64-apple-darwin/memgate ~/.local/bin/
+```
+
+From source:
+
+```sh
+git clone https://github.com/OWNER/memgate
+cd memgate
+cargo install --path .        # or: cargo build --release && cp target/release/memgate ~/.local/bin/
+```
+
+Shell completions:
+
+```sh
+memgate completions bash > ~/.local/share/bash-completion/completions/memgate
+memgate completions zsh  > "${fpath[1]}/_memgate"
+memgate completions fish > ~/.config/fish/completions/memgate.fish
+```
 
 ## Quick start
 
