@@ -118,11 +118,11 @@ pub struct SettingsArgs {
     #[arg(long, value_name = "N")]
     pub retry: Option<u32>,
 
-    /// CARGO_BUILD_JOBS for the job, if not already set [default: 1 per 4G of RAM, at most the CPU count]
+    /// Set CARGO_BUILD_JOBS, even if already set [default: 1 per 4G of RAM, at most the CPU count, only if unset]
     #[arg(long, value_name = "N", value_parser = parse_count, conflicts_with = "no_env")]
     pub jobs: Option<usize>,
 
-    /// RUST_TEST_THREADS and NEXTEST_TEST_THREADS, if not already set [default: 1 per 6G of RAM]
+    /// Set RUST_TEST_THREADS and NEXTEST_TEST_THREADS, even if already set [default: 1 per 6G of RAM, only if unset]
     #[arg(long, value_name = "N", value_parser = parse_count, conflicts_with = "no_env")]
     pub test_threads: Option<usize>,
 

@@ -52,6 +52,10 @@ pub struct Settings {
     pub env_defaults: bool,
     /// Re-queues after a machine-pressure kill.
     pub retry: u32,
+    /// `--jobs` / `--test-threads` were given on the command line: they
+    /// override inherited variables. Other sources only fill unset ones.
+    pub jobs_forced: bool,
+    pub test_threads_forced: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -122,6 +126,8 @@ impl Settings {
             test_threads: ((gb / 6.0) as usize).clamp(1, cpus),
             env_defaults: true,
             retry: 0,
+            jobs_forced: false,
+            test_threads_forced: false,
         }
     }
 }
@@ -413,6 +419,8 @@ pub fn resolve(
             test_threads,
             env_defaults,
             retry,
+            jobs_forced: o.jobs.is_some(),
+            test_threads_forced: o.test_threads.is_some(),
         },
         profile: profile.map(String::from),
         sources: src.seen,
@@ -500,25 +508,26 @@ pub fn load(o: &Overrides, profile: Option<&str>) -> Result<Resolved, String> {
     })
 }
 
-/// Environment defaults for cargo and test runners. Variables the caller
-/// already set always win, even over `--jobs` / `--test-threads`.
+/// Environment for cargo and test runners. `--jobs` / `--test-threads` given
+/// on the command line override inherited variables; values from the config
+/// file, a profile or the defaults only fill in variables that are unset.
 pub fn cargo_env(is_set: &dyn Fn(&str) -> bool, s: &Settings) -> Vec<(String, String)> {
     let mut out = Vec::new();
     if !s.env_defaults {
         return out;
     }
-    let mut put = |key: &str, value: String| {
-        if !is_set(key) {
+    let mut put = |key: &str, value: String, forced: bool| {
+        if forced || !is_set(key) {
             out.push((key.to_string(), value));
         }
     };
-    put("CARGO_BUILD_JOBS", s.jobs.to_string());
+    put("CARGO_BUILD_JOBS", s.jobs.to_string(), s.jobs_forced);
     let tt = s.test_threads.to_string();
-    put("RUST_TEST_THREADS", tt.clone());
+    put("RUST_TEST_THREADS", tt.clone(), s.test_threads_forced);
     // nextest ignores RUST_TEST_THREADS (its default is one thread per core).
-    put("NEXTEST_TEST_THREADS", tt);
+    put("NEXTEST_TEST_THREADS", tt, s.test_threads_forced);
     // Incremental artifacts cost memory and disk and rarely help a guarded build.
-    put("CARGO_INCREMENTAL", "0".to_string());
+    put("CARGO_INCREMENTAL", "0".to_string(), false);
     out
 }
 
@@ -820,6 +829,37 @@ mod tests {
         let only_jobs_set = cargo_env(&|k| k == "CARGO_BUILD_JOBS", &s);
         assert!(!only_jobs_set.iter().any(|(k, _)| k == "CARGO_BUILD_JOBS"));
         assert_eq!(only_jobs_set.len(), 3);
+
+        // A command-line flag wins over an inherited value.
+        let forced = Settings {
+            jobs: 2,
+            jobs_forced: true,
+            ..s.clone()
+        };
+        let v = cargo_env(&|_| true, &forced);
+        assert_eq!(v, vec![("CARGO_BUILD_JOBS".to_string(), "2".to_string())]);
+        // A config value does not.
+        let r = resolve(
+            &Overrides::default(),
+            &no_env,
+            &file("jobs = 3\n"),
+            None,
+            MAC24,
+        )
+        .unwrap();
+        assert!(cargo_env(&|_| true, &r.settings).is_empty());
+        let r = resolve(
+            &Overrides {
+                jobs: Some(3),
+                ..Default::default()
+            },
+            &no_env,
+            &FileConfig::default(),
+            None,
+            MAC24,
+        )
+        .unwrap();
+        assert!(r.settings.jobs_forced && !r.settings.test_threads_forced);
 
         let off = Settings {
             env_defaults: false,

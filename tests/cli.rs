@@ -994,18 +994,18 @@ fn legacy_invocation_works_unchanged() {
     let out = env
         .memgate()
         .env("CARGO_BUILD_JOBS", "2")
+        .env("MEMGATE_JOBS", "6")
         .args([
-            "run", "--max-gb", "9", "--floor-gb", "0.001", "--start-gb", "0", "--jobs", "6",
-            "--test-threads", "4", "--", "sh", "-c",
+            "run", "--max-gb", "9", "--floor-gb", "0.001", "--start-gb", "0", "--", "sh", "-c",
             "echo $CARGO_BUILD_JOBS $RUST_TEST_THREADS $NEXTEST_TEST_THREADS $CARGO_INCREMENTAL; exit 3",
         ])
         .output()
         .unwrap();
     assert_eq!(code(&out), 3, "{}", stderr(&out));
-    assert_eq!(
-        String::from_utf8_lossy(&out.stdout).trim(),
-        "2 4 4 0",
-        "an exported CARGO_BUILD_JOBS beats --jobs"
+    let threads = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    assert!(
+        threads.starts_with("2 "),
+        "an exported CARGO_BUILD_JOBS beats the default and MEMGATE_JOBS: {threads}"
     );
     let err = stderr(&out);
     let last = err.trim().lines().last().unwrap_or_default();
@@ -1046,6 +1046,32 @@ fn legacy_invocation_works_unchanged() {
         .unwrap();
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["settings"]["slots"]["source"], "env MEMGATE_SLOTS");
+}
+
+#[test]
+fn explicit_flags_beat_exported_cargo_variables() {
+    let env = Env::new();
+    let script = "echo $CARGO_BUILD_JOBS $RUST_TEST_THREADS $NEXTEST_TEST_THREADS";
+    let cfg = env.path("config.toml");
+    fs::write(&cfg, "jobs = 5\ntest_threads = 5\n").unwrap();
+    let run = |args: &[&str]| {
+        let out = env
+            .memgate()
+            .env("MEMGATE_CONFIG", &cfg)
+            .env("CARGO_BUILD_JOBS", "2")
+            .env("RUST_TEST_THREADS", "3")
+            .args(["run"])
+            .args(args)
+            .args(["--", "sh", "-c", script])
+            .output()
+            .unwrap();
+        assert_eq!(code(&out), 0, "{}", stderr(&out));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    // Flags win over inherited values.
+    assert_eq!(run(&["--jobs", "6", "--test-threads", "4"]), "6 4 4");
+    // Config values only fill what is unset.
+    assert_eq!(run(&[]), "2 3 5");
 }
 
 #[test]

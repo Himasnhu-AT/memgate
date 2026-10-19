@@ -121,10 +121,11 @@ memgate run --jobs 2 --max-gb 12 -- \
     cargo build --release --target aarch64-apple-darwin --target x86_64-apple-darwin
 ```
 
-memgate never overrides a variable you already exported: `--jobs`,
-`--test-threads` and the defaults only fill in variables that are unset
-(`CARGO_BUILD_JOBS=2 memgate --jobs 6 -- …` builds with 2 jobs).
-`--no-env` sets nothing.
+`--jobs` and `--test-threads` on the command line override values you
+already exported. Values from the config file, a profile, `MEMGATE_JOBS`
+or the defaults only fill in variables that are unset, so with
+`CARGO_BUILD_JOBS=2` exported, `memgate -- cargo build` builds with 2 jobs
+and `memgate --jobs 6 -- cargo build` with 6. `--no-env` sets nothing.
 
 ### Sequential or parallel
 
