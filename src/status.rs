@@ -45,6 +45,7 @@ pub fn report(
                 "rss_bytes": live_rss(e, procs),
                 "peak_bytes": e.peak.max(live_rss(e, procs)),
                 "reserve_bytes": e.reserve,
+                "slots": e.slots,
             })
         })
         .collect();
@@ -198,6 +199,7 @@ mod tests {
             rss: 123,
             peak: 456,
             kill_request: None,
+            slots: 1,
         };
         let l = Ledger {
             entries: vec![

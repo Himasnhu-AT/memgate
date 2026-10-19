@@ -47,7 +47,7 @@ cargo install memgate
 ```
 
 Prebuilt binaries for macOS (Apple silicon and Intel) and Linux x86_64 are
-attached to each [GitHub release](https://github.com/OWNER/memgate/releases):
+attached to each [GitHub release](https://github.com/himasnhu-at/memgate/releases):
 
 ```sh
 tar -xzf memgate-v0.1.0-aarch64-apple-darwin.tar.gz
@@ -57,7 +57,7 @@ install -m 755 memgate-v0.1.0-aarch64-apple-darwin/memgate ~/.local/bin/
 From source:
 
 ```sh
-git clone https://github.com/OWNER/memgate
+git clone https://github.com/himasnhu-at/memgate
 cd memgate
 cargo install --path .        # or: cargo build --release && cp target/release/memgate ~/.local/bin/
 ```
@@ -121,8 +121,10 @@ memgate run --jobs 2 --max-gb 12 -- \
     cargo build --release --target aarch64-apple-darwin --target x86_64-apple-darwin
 ```
 
-`--jobs` and `--test-threads` override values you already exported; the
-defaults only fill in variables that are unset. `--no-env` sets nothing.
+memgate never overrides a variable you already exported: `--jobs`,
+`--test-threads` and the defaults only fill in variables that are unset
+(`CARGO_BUILD_JOBS=2 memgate --jobs 6 -- …` builds with 2 jobs).
+`--no-env` sets nothing.
 
 ### Sequential or parallel
 
@@ -284,7 +286,8 @@ retry         0          default
 ```
 
 Since every job compares against its own settings, give all callers the
-same `slots` (the config file is the easy way).
+same `slots` (the config file is the easy way); memgate warns when a job's
+`slots` differs from what the other jobs in the ledger use.
 
 ## Exit codes
 
@@ -379,7 +382,9 @@ directly, and Ctrl-Z suspends memgate together with it.
 - **One machine.** Coordination is through a local file; it is not meant
   for NFS or for containers that don't share the state directory.
 - **Settings are per caller.** Each job applies its own cap and floor, and
-  checks slots against its own `slots` value.
+  checks slots against its own `slots` value. Each ledger entry records the
+  `slots` its caller used, and a new job whose value differs from the
+  others prints a warning, so a stray setting is visible.
 - **A stuck queue head blocks the queue.** If the first waiting memgate is
   stopped (for example with Ctrl-Z in a terminal you forgot about), jobs
   behind it wait. `memgate status` shows who is first.

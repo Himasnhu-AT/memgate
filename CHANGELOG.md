@@ -33,14 +33,16 @@ First release.
 - Nested memgate calls inside a job run directly instead of taking a
   second slot.
 - Cargo defaults: `CARGO_BUILD_JOBS`, `RUST_TEST_THREADS`,
-  `NEXTEST_TEST_THREADS`, `CARGO_INCREMENTAL=0` when unset; `--jobs`,
-  `--test-threads`, `--no-env`.
+  `NEXTEST_TEST_THREADS`, `CARGO_INCREMENTAL=0`, set only when unset;
+  `--jobs`, `--test-threads`, `--no-env`.
 - Configuration: flags, then `MEMGATE_*` environment variables, then a
   `[profile.NAME]` chosen with `--profile`, then the TOML config file, then
   defaults scaled to the machine's RAM and CPUs. `memgate config init`,
   `show` (with each value's source), `path` and `check`.
 - `memgate completions <bash|zsh|fish>`.
+- A warning when a job's `slots` differs from the value other jobs in the
+  ledger use.
 - Release workflow building macOS (arm64, x86_64) and Linux x86_64 binaries.
 - macOS (sysctl, libproc) and Linux (`/proc`) support.
 
-[0.1.0]: https://github.com/OWNER/memgate/releases/tag/v0.1.0
+[0.1.0]: https://github.com/himasnhu-at/memgate/releases/tag/v0.1.0

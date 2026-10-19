@@ -60,6 +60,9 @@ pub struct Entry {
     /// Set by another memgate that chose this job as the machine-pressure victim.
     #[serde(default)]
     pub kill_request: Option<String>,
+    /// The `slots` setting this job's caller used (0 if unknown).
+    #[serde(default)]
+    pub slots: usize,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -76,6 +79,19 @@ pub struct Ledger {
 }
 
 impl Ledger {
+    /// `slots` values used by other jobs that differ from `mine`, ascending.
+    pub fn other_slots(&self, mine: usize, except: u64) -> Vec<usize> {
+        let mut v: Vec<usize> = self
+            .entries
+            .iter()
+            .filter(|e| e.id != except && e.slots != 0 && e.slots != mine)
+            .map(|e| e.slots)
+            .collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+
     pub fn get(&self, id: u64) -> Option<&Entry> {
         self.entries.iter().find(|e| e.id == id)
     }
@@ -395,6 +411,7 @@ mod tests {
             rss: 0,
             peak: 0,
             kill_request: None,
+            slots: 2,
         }
     }
 
@@ -537,6 +554,21 @@ mod tests {
 
         let only_waiting = ledger(vec![entry(3, State::Waiting)]);
         assert_eq!(pressure_victim(&only_waiting, 10_000, 0), None);
+    }
+
+    #[test]
+    fn slots_disagreement_is_found() {
+        let mut l = ledger(vec![
+            entry(1, State::Running),
+            entry(2, State::Waiting),
+            entry(3, State::Waiting),
+        ]);
+        l.get_mut(2).unwrap().slots = 4;
+        l.get_mut(3).unwrap().slots = 0;
+        assert_eq!(l.other_slots(2, 3), vec![4]);
+        assert_eq!(l.other_slots(4, 2), vec![2]);
+        assert_eq!(l.other_slots(2, 2), Vec::<usize>::new());
+        assert_eq!(l.other_slots(3, 99), vec![2, 4]);
     }
 
     #[test]

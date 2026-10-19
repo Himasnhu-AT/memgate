@@ -184,15 +184,25 @@ impl<'a> Gate<'a> {
             rss: 0,
             peak: 0,
             kill_request: None,
+            slots: spec.settings.slots,
         };
-        let id = store.with(|l| {
+        let (id, others) = store.with(|l| {
             let id = l.next_id.max(1);
             l.next_id = id + 1;
             template.id = id;
             l.entries.push(template.clone());
-            id
+            (id, l.other_slots(template.slots, id))
         })?;
         template.id = id;
+        if !others.is_empty() {
+            let list: Vec<String> = others.iter().map(|n| n.to_string()).collect();
+            spec.say(&format!(
+                "this job uses slots = {}, but other jobs in the ledger use {}; \
+                 set `slots` in the shared config file so every caller agrees",
+                template.slots,
+                list.join(", ")
+            ));
+        }
         Ok(Gate {
             store,
             id,

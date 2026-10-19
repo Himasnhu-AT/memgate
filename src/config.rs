@@ -52,9 +52,6 @@ pub struct Settings {
     pub env_defaults: bool,
     /// Re-queues after a machine-pressure kill.
     pub retry: u32,
-    /// `--jobs` / `--test-threads` were given: override inherited variables.
-    pub jobs_forced: bool,
-    pub test_threads_forced: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -125,8 +122,6 @@ impl Settings {
             test_threads: ((gb / 6.0) as usize).clamp(1, cpus),
             env_defaults: true,
             retry: 0,
-            jobs_forced: false,
-            test_threads_forced: false,
         }
     }
 }
@@ -252,6 +247,17 @@ pub fn parse_file(text: &str) -> Result<FileConfig, String> {
     Ok(cfg)
 }
 
+/// Older variable names still read after `MEMGATE_*`, so existing setups
+/// keep working; not documented.
+fn legacy_var(key: &str) -> String {
+    match key {
+        "max_gb" | "floor_gb" | "start_gb" | "slots" => {
+            format!("MEMGUARD_{}", key.to_ascii_uppercase())
+        }
+        _ => String::new(),
+    }
+}
+
 struct Sources<'a> {
     env: Lookup<'a>,
     profile: Option<(&'a str, &'a Layer)>,
@@ -271,9 +277,17 @@ impl Sources<'_> {
         show: impl Fn(&T) -> String,
     ) -> Result<T, String> {
         let var = format!("MEMGATE_{}", key.to_ascii_uppercase());
+        let from_env = [var.clone(), legacy_var(key)]
+            .into_iter()
+            .filter(|v| !v.is_empty())
+            .find_map(|v| {
+                (self.env)(&v)
+                    .filter(|x| !x.trim().is_empty())
+                    .map(|x| (v, x))
+            });
         let (value, source) = if let Some(v) = flag {
             (v, Source::Flag)
-        } else if let Some(v) = (self.env)(&var).filter(|v| !v.trim().is_empty()) {
+        } else if let Some((var, v)) = from_env {
             let parsed = parse(&v).map_err(|e| format!("{var}: {e}"))?;
             (parsed, Source::Env(var))
         } else if let Some((name, v)) = self
@@ -399,8 +413,6 @@ pub fn resolve(
             test_threads,
             env_defaults,
             retry,
-            jobs_forced: o.jobs.is_some(),
-            test_threads_forced: o.test_threads.is_some(),
         },
         profile: profile.map(String::from),
         sources: src.seen,
@@ -488,25 +500,25 @@ pub fn load(o: &Overrides, profile: Option<&str>) -> Result<Resolved, String> {
     })
 }
 
-/// Environment defaults for cargo and test runners. Variables already set are
-/// left alone unless the matching flag was given explicitly.
+/// Environment defaults for cargo and test runners. Variables the caller
+/// already set always win, even over `--jobs` / `--test-threads`.
 pub fn cargo_env(is_set: &dyn Fn(&str) -> bool, s: &Settings) -> Vec<(String, String)> {
     let mut out = Vec::new();
     if !s.env_defaults {
         return out;
     }
-    let mut put = |key: &str, value: String, force: bool| {
-        if force || !is_set(key) {
+    let mut put = |key: &str, value: String| {
+        if !is_set(key) {
             out.push((key.to_string(), value));
         }
     };
-    put("CARGO_BUILD_JOBS", s.jobs.to_string(), s.jobs_forced);
+    put("CARGO_BUILD_JOBS", s.jobs.to_string());
     let tt = s.test_threads.to_string();
-    put("RUST_TEST_THREADS", tt.clone(), s.test_threads_forced);
+    put("RUST_TEST_THREADS", tt.clone());
     // nextest ignores RUST_TEST_THREADS (its default is one thread per core).
-    put("NEXTEST_TEST_THREADS", tt, s.test_threads_forced);
+    put("NEXTEST_TEST_THREADS", tt);
     // Incremental artifacts cost memory and disk and rarely help a guarded build.
-    put("CARGO_INCREMENTAL", "0".to_string(), false);
+    put("CARGO_INCREMENTAL", "0".to_string());
     out
 }
 
@@ -723,6 +735,26 @@ mod tests {
     }
 
     #[test]
+    fn legacy_variables_come_after_memgate_ones() {
+        let env = |k: &str| match k {
+            "MEMGUARD_MAX_GB" => Some("12".to_string()),
+            "MEMGUARD_SLOTS" => Some("1".to_string()),
+            "MEMGATE_SLOTS" => Some("3".to_string()),
+            "MEMGUARD_JOBS" => Some("1".to_string()),
+            _ => None,
+        };
+        let f = file("max_gb = 5\n");
+        let r = resolve(&Overrides::default(), &env, &f, None, MAC24).unwrap();
+        assert_eq!(r.settings.max, 12 * GIB, "legacy env beats the file");
+        assert_eq!(
+            r.source("max_gb"),
+            Some(&Source::Env("MEMGUARD_MAX_GB".into()))
+        );
+        assert_eq!(r.settings.slots, 3, "MEMGATE_ wins over the legacy name");
+        assert_eq!(r.settings.jobs, 6, "only the four old names are read");
+    }
+
+    #[test]
     fn hidden_timing_knobs() {
         let env = |k: &str| (k == "MEMGATE_POLL_MS").then(|| "50".to_string());
         let r = resolve(
@@ -785,14 +817,9 @@ mod tests {
         assert!(none_set.contains(&("CARGO_INCREMENTAL".into(), "0".into())));
 
         assert!(cargo_env(&|_| true, &s).is_empty());
-
-        let forced = Settings {
-            jobs: 2,
-            jobs_forced: true,
-            ..s.clone()
-        };
-        let v = cargo_env(&|_| true, &forced);
-        assert_eq!(v, vec![("CARGO_BUILD_JOBS".to_string(), "2".to_string())]);
+        let only_jobs_set = cargo_env(&|k| k == "CARGO_BUILD_JOBS", &s);
+        assert!(!only_jobs_set.iter().any(|(k, _)| k == "CARGO_BUILD_JOBS"));
+        assert_eq!(only_jobs_set.len(), 3);
 
         let off = Settings {
             env_defaults: false,

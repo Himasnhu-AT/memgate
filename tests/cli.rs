@@ -47,7 +47,10 @@ impl Env {
                 "RUST_TEST_THREADS",
                 "NEXTEST_TEST_THREADS",
             ];
-            if k.starts_with("MEMGATE_") || cargo.contains(&k.as_str()) {
+            if k.starts_with("MEMGATE_")
+                || k.starts_with("MEMGUARD_")
+                || cargo.contains(&k.as_str())
+            {
                 c.env_remove(k);
             }
         }
@@ -981,4 +984,87 @@ fn version_and_help() {
         "{}",
         stderr(&out)
     );
+}
+
+#[test]
+fn legacy_invocation_works_unchanged() {
+    // How the earlier wrapper script was called: its flags, `--`, the command,
+    // and its environment variable names.
+    let env = Env::new();
+    let out = env
+        .memgate()
+        .env("CARGO_BUILD_JOBS", "2")
+        .args([
+            "run", "--max-gb", "9", "--floor-gb", "0.001", "--start-gb", "0", "--jobs", "6",
+            "--test-threads", "4", "--", "sh", "-c",
+            "echo $CARGO_BUILD_JOBS $RUST_TEST_THREADS $NEXTEST_TEST_THREADS $CARGO_INCREMENTAL; exit 3",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(code(&out), 3, "{}", stderr(&out));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "2 4 4 0",
+        "an exported CARGO_BUILD_JOBS beats --jobs"
+    );
+    let err = stderr(&out);
+    let last = err.trim().lines().last().unwrap_or_default();
+    assert!(
+        last.starts_with("memgate: peak ") && last.contains("exit 3"),
+        "{err}"
+    );
+
+    let out = env
+        .memgate()
+        .env("MEMGUARD_MAX_GB", "0.02")
+        .args(["run", "--", &alloc(), "64", "30"])
+        .output()
+        .unwrap();
+    assert_eq!(code(&out), 137);
+    assert!(
+        stderr(&out).contains("over the cap of 20 MB"),
+        "{}",
+        stderr(&out)
+    );
+
+    let v: Value = serde_json::from_slice(
+        &env.memgate()
+            .env("MEMGUARD_SLOTS", "1")
+            .args(["status", "--json"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(v["settings"]["slots"], 1);
+    let out = env
+        .memgate()
+        .env("MEMGUARD_SLOTS", "1")
+        .env("MEMGATE_SLOTS", "4")
+        .args(["config", "show", "--json"])
+        .output()
+        .unwrap();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["settings"]["slots"]["source"], "env MEMGATE_SLOTS");
+}
+
+#[test]
+fn warns_when_callers_disagree_on_slots() {
+    let env = Env::new();
+    let blocker = env.spawn(&["run", "--slots", "2", "--", "sleep", "1"]);
+    env.running(1);
+    let out = env.run(&["run", "--slots", "3", "--", "true"]);
+    assert_eq!(code(&out), 0);
+    let err = stderr(&out);
+    assert!(
+        err.contains("uses slots = 3, but other jobs in the ledger use 2"),
+        "{err}"
+    );
+    let out = env.run(&["run", "--slots", "2", "--", "true"]);
+    assert!(
+        !stderr(&out).contains("other jobs in the ledger"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(code(&finish(blocker)), 0);
 }
