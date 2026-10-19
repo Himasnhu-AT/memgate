@@ -1,0 +1,764 @@
+//! End-to-end tests of the memgate binary. Each test gets its own state
+//! directory and fakes the machine's memory, so results don't depend on the
+//! machine running them and tests can run in parallel.
+
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+use tempfile::TempDir;
+
+const TIMEOUT: Duration = Duration::from_secs(30);
+
+struct Env {
+    dir: TempDir,
+}
+
+impl Env {
+    fn new() -> Env {
+        let env = Env {
+            dir: tempfile::tempdir().unwrap(),
+        };
+        env.set_available_mb(32_768);
+        env
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.path().join(name)
+    }
+
+    fn set_available_mb(&self, mb: u64) {
+        let tmp = self.path("available.tmp");
+        fs::write(&tmp, mb.to_string()).unwrap();
+        fs::rename(tmp, self.path("available")).unwrap();
+    }
+
+    /// A memgate command with test settings: 64 GB of fake RAM, fast polling,
+    /// no memory thresholds unless a test sets them.
+    fn memgate(&self) -> Command {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_memgate"));
+        for (k, _) in std::env::vars() {
+            let cargo = [
+                "CARGO_BUILD_JOBS",
+                "CARGO_INCREMENTAL",
+                "RUST_TEST_THREADS",
+                "NEXTEST_TEST_THREADS",
+            ];
+            if k.starts_with("MEMGATE_") || cargo.contains(&k.as_str()) {
+                c.env_remove(k);
+            }
+        }
+        c.current_dir(self.dir.path())
+            .env("MEMGATE_STATE_DIR", self.path("state"))
+            .env("MEMGATE_CONFIG", self.path("no-config.toml"))
+            .env("MEMGATE_TEST_TOTAL_MB", "65536")
+            .env("MEMGATE_TEST_AVAILABLE_FILE", self.path("available"))
+            .env("MEMGATE_POLL_MS", "50")
+            .env("MEMGATE_START_GB", "0")
+            .env("MEMGATE_RESERVE_GB", "0")
+            .env("MEMGATE_FLOOR_GB", "1M")
+            .env("MEMGATE_GRACE_SECS", "2")
+            .stdin(Stdio::null());
+        c
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        let child = self
+            .memgate()
+            .args(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        finish(child)
+    }
+
+    fn spawn(&self, args: &[&str]) -> Child {
+        self.memgate()
+            .args(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
+    fn status(&self) -> Value {
+        let out = self.run(&["status", "--json"]);
+        assert!(out.status.success(), "{}", stderr(&out));
+        serde_json::from_slice(&out.stdout).unwrap()
+    }
+
+    fn wait_status(&self, what: &str, cond: impl Fn(&Value) -> bool) -> Value {
+        let t0 = Instant::now();
+        loop {
+            let v = self.status();
+            if cond(&v) {
+                return v;
+            }
+            assert!(t0.elapsed() < TIMEOUT, "timed out waiting for {what}: {v}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn running(&self, n: usize) -> Value {
+        self.wait_status(&format!("{n} running"), |v| {
+            v["running"].as_array().unwrap().len() == n
+        })
+    }
+
+    fn queued(&self, n: usize) -> Value {
+        self.wait_status(&format!("{n} queued"), |v| {
+            v["queued"].as_array().unwrap().len() == n
+        })
+    }
+
+    fn log(&self) -> Vec<String> {
+        fs::read_to_string(self.path("log"))
+            .unwrap_or_default()
+            .lines()
+            .map(String::from)
+            .collect()
+    }
+}
+
+/// Waits for a child with a timeout, collecting its output.
+fn finish(mut child: Child) -> Output {
+    let t0 = Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if t0.elapsed() > TIMEOUT {
+            let _ = child.kill();
+            panic!("memgate did not finish within {TIMEOUT:?}");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    child.wait_with_output().unwrap()
+}
+
+fn code(out: &Output) -> i32 {
+    out.status.code().unwrap_or(-1)
+}
+
+fn stderr(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+/// The allocation helper (examples/alloc.rs), built by `cargo test`.
+fn alloc() -> String {
+    let p = Path::new(env!("CARGO_BIN_EXE_memgate"))
+        .parent()
+        .unwrap()
+        .join("examples")
+        .join("alloc");
+    assert!(
+        p.exists(),
+        "{} is missing; run the whole suite with `cargo test` (it builds examples)",
+        p.display()
+    );
+    p.display().to_string()
+}
+
+fn alive(pid: i32) -> bool {
+    // SAFETY: signal 0 only checks for existence.
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+/// Waits for `pid` to be gone (reaped by init), failing after a few seconds.
+fn assert_gone(pid: i32) {
+    let t0 = Instant::now();
+    while alive(pid) {
+        assert!(
+            t0.elapsed() < Duration::from_secs(5),
+            "process {pid} outlived its job"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn read_pid(path: &Path) -> i32 {
+    let t0 = Instant::now();
+    loop {
+        if let Some(pid) = fs::read_to_string(path)
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+        {
+            return pid;
+        }
+        assert!(t0.elapsed() < TIMEOUT, "no pid in {}", path.display());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The most jobs in the log ("start"/"end" lines) that overlapped.
+fn max_overlap(log: &[String]) -> usize {
+    let (mut now, mut max) = (0usize, 0usize);
+    for line in log {
+        if line.starts_with("start") {
+            now += 1;
+            max = max.max(now);
+        } else if line.starts_with("end") {
+            now -= 1;
+        }
+    }
+    max
+}
+
+const LOGGED_JOB: &str = "echo start >> log; sleep 0.3; echo end >> log";
+
+#[test]
+fn exit_code_passes_through() {
+    let env = Env::new();
+    assert_eq!(code(&env.run(&["run", "--", "sh", "-c", "exit 7"])), 7);
+    assert_eq!(
+        code(&env.run(&["--", "sh", "-c", "exit 3"])),
+        3,
+        "shorthand"
+    );
+    assert_eq!(code(&env.run(&["true"])), 0, "shorthand without --");
+    let out = env.run(&["run", "--", "definitely-not-a-command-xyz"]);
+    assert_eq!(code(&out), 127);
+    assert!(stderr(&out).contains("cannot run"), "{}", stderr(&out));
+    // The child sees the cargo defaults, but not over values already set.
+    let out = env
+        .memgate()
+        .env("CARGO_BUILD_JOBS", "3")
+        .args([
+            "run",
+            "--test-threads",
+            "2",
+            "--",
+            "sh",
+            "-c",
+            "echo $CARGO_BUILD_JOBS $RUST_TEST_THREADS $CARGO_INCREMENTAL",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "3 2 0");
+    let out = env
+        .memgate()
+        .args([
+            "run",
+            "--no-env",
+            "--",
+            "sh",
+            "-c",
+            "echo ${CARGO_INCREMENTAL:-unset}",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "unset");
+}
+
+#[test]
+fn killed_at_the_rss_cap() {
+    let env = Env::new();
+    let t0 = Instant::now();
+    let out = env.run(&["run", "--max-gb", "20M", "--", &alloc(), "64", "30"]);
+    assert_eq!(code(&out), 137, "{}", stderr(&out));
+    let err = stderr(&out);
+    assert!(err.contains("over the cap of 20 MB"), "{err}");
+    assert!(err.contains("peak"), "{err}");
+    assert!(t0.elapsed() < Duration::from_secs(10));
+}
+
+#[test]
+fn quiet_keeps_only_the_kill_reason() {
+    let env = Env::new();
+    let out = env.run(&["run", "-q", "--", "true"]);
+    assert_eq!(code(&out), 0);
+    assert_eq!(stderr(&out), "");
+    let out = env.run(&["run", "-q", "--max-gb", "20M", "--", &alloc(), "64", "30"]);
+    assert_eq!(code(&out), 137);
+    let err = stderr(&out);
+    assert!(err.contains("killing") && !err.contains("peak"), "{err}");
+}
+
+#[test]
+fn no_orphans_after_a_cap_kill() {
+    let env = Env::new();
+    let script = format!("sleep 300 & echo $! > bg.pid; exec {} 64 30", alloc());
+    let out = env.run(&["run", "--max-gb", "20M", "--", "sh", "-c", &script]);
+    assert_eq!(code(&out), 137, "{}", stderr(&out));
+    assert_gone(read_pid(&env.path("bg.pid")));
+}
+
+#[test]
+fn no_orphans_after_ctrl_c() {
+    let env = Env::new();
+    // The foreground sleep dies of the forwarded SIGINT, and so does sh. The
+    // background sleep was started with SIGINT ignored (non-interactive sh
+    // does that), so it would outlive the job without memgate's sweep.
+    let child = env.spawn(&[
+        "run",
+        "--",
+        "sh",
+        "-c",
+        "sleep 300 & echo $! > bg.pid; sleep 300",
+    ]);
+    let bg = read_pid(&env.path("bg.pid"));
+    env.running(1);
+    // SAFETY: plain kill.
+    unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
+    let out = finish(child);
+    assert_eq!(code(&out), 130, "{}", stderr(&out));
+    assert_gone(bg);
+    env.running(0);
+}
+
+#[test]
+fn signal_escalates_to_sigkill_after_the_grace_period() {
+    let env = Env::new();
+    // The whole tree ignores SIGINT.
+    let script = "trap '' INT; sleep 300 & echo $! > bg.pid; wait";
+    let child = env.spawn(&["run", "--grace-secs", "1", "--", "sh", "-c", script]);
+    let bg = read_pid(&env.path("bg.pid"));
+    env.running(1);
+    let t0 = Instant::now();
+    // SAFETY: plain kill.
+    unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
+    let out = finish(child);
+    assert_eq!(code(&out), 137, "{}", stderr(&out));
+    let took = t0.elapsed();
+    assert!(
+        took >= Duration::from_millis(900) && took < Duration::from_secs(5),
+        "{took:?}"
+    );
+    assert_gone(bg);
+}
+
+#[test]
+fn sigint_while_queued_leaves_the_queue() {
+    let env = Env::new();
+    let blocker = env.spawn(&["run", "--slots", "1", "--", "sleep", "1"]);
+    env.running(1);
+    let waiter = env.spawn(&["run", "--slots", "1", "--", "true"]);
+    env.queued(1);
+    // SAFETY: plain kill.
+    unsafe { libc::kill(waiter.id() as i32, libc::SIGTERM) };
+    assert_eq!(code(&finish(waiter)), 128 + libc::SIGTERM);
+    env.queued(0);
+    assert_eq!(code(&finish(blocker)), 0);
+}
+
+#[test]
+fn slots_cap_concurrency() {
+    let env = Env::new();
+    let jobs: Vec<Child> = (0..5)
+        .map(|_| env.spawn(&["run", "--slots", "2", "--", "sh", "-c", LOGGED_JOB]))
+        .collect();
+    for j in jobs {
+        let out = finish(j);
+        assert_eq!(code(&out), 0, "{}", stderr(&out));
+    }
+    let log = env.log();
+    assert_eq!(log.iter().filter(|l| *l == "start").count(), 5);
+    let overlap = max_overlap(&log);
+    assert!(overlap <= 2, "{overlap} jobs overlapped: {log:?}");
+}
+
+#[test]
+fn queue_is_first_in_first_out() {
+    let env = Env::new();
+    let first = env.spawn(&[
+        "run",
+        "--slots",
+        "1",
+        "--",
+        "sh",
+        "-c",
+        "echo 0 >> log; sleep 1.5",
+    ]);
+    env.running(1);
+    let mut rest = Vec::new();
+    for i in 1..=4 {
+        let script = format!("echo {i} >> log");
+        rest.push(env.spawn(&["run", "--slots", "1", "--", "sh", "-c", &script]));
+        env.queued(i);
+    }
+    let queue = env.status()["queued"].clone();
+    let positions: Vec<u64> = queue
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|q| q["position"].as_u64().unwrap())
+        .collect();
+    assert_eq!(positions, vec![1, 2, 3, 4]);
+    assert_eq!(code(&finish(first)), 0);
+    for c in rest {
+        assert_eq!(code(&finish(c)), 0);
+    }
+    assert_eq!(env.log(), vec!["0", "1", "2", "3", "4"]);
+}
+
+#[test]
+fn exclusive_never_overlaps() {
+    let env = Env::new();
+    let job = |name: &str| format!("echo start {name} >> log; sleep 0.4; echo end {name} >> log");
+    let a = env.spawn(&["run", "--slots", "4", "--", "sh", "-c", &job("a")]);
+    env.running(1);
+    let x = env.spawn(&[
+        "run",
+        "--slots",
+        "4",
+        "--exclusive",
+        "--",
+        "sh",
+        "-c",
+        &job("x"),
+    ]);
+    env.queued(1);
+    let b = env.spawn(&["run", "--slots", "4", "--", "sh", "-c", &job("b")]);
+    let c = env.spawn(&["run", "--slots", "4", "--", "sh", "-c", &job("c")]);
+    env.queued(3);
+    for child in [a, x, b, c] {
+        assert_eq!(code(&finish(child)), 0);
+    }
+    let log = env.log();
+    let at = |l: &str| log.iter().position(|x| x == l).unwrap();
+    assert!(at("start x") == at("end a") + 1, "x waits for a: {log:?}");
+    assert!(
+        at("end x") + 1 == at("start b").min(at("start c")),
+        "b, c wait for x: {log:?}"
+    );
+    assert_eq!(
+        max_overlap(&log[at("end x") + 1..]),
+        2,
+        "b and c run together: {log:?}"
+    );
+}
+
+#[test]
+fn waits_for_available_memory() {
+    let env = Env::new();
+    env.set_available_mb(100);
+    let child = env.spawn(&["run", "--start-gb", "200M", "--", "true"]);
+    env.queued(1);
+    std::thread::sleep(Duration::from_millis(200));
+    env.queued(1);
+    env.set_available_mb(300);
+    let out = finish(child);
+    assert_eq!(code(&out), 0);
+    assert!(stderr(&out).contains("waiting:"), "{}", stderr(&out));
+}
+
+#[test]
+fn reservation_holds_back_the_next_job() {
+    let env = Env::new();
+    env.set_available_mb(1000);
+    // Job a reserves 800 MB for its first 60 s; with 1000 MB available, b
+    // (needing 300 MB) must wait for a even though a slot is free.
+    let a = env.spawn(&[
+        "run",
+        "--reserve-gb",
+        "800M",
+        "--",
+        "sh",
+        "-c",
+        "echo a >> log; sleep 0.6; echo a-end >> log",
+    ]);
+    env.running(1);
+    let b = env.spawn(&[
+        "run",
+        "--start-gb",
+        "300M",
+        "--",
+        "sh",
+        "-c",
+        "echo b >> log",
+    ]);
+    assert_eq!(code(&finish(a)), 0);
+    assert_eq!(code(&finish(b)), 0);
+    assert_eq!(env.log(), vec!["a", "a-end", "b"]);
+}
+
+#[test]
+fn machine_pressure_kills_the_newest_job_first() {
+    let env = Env::new();
+    let opts = ["run", "--floor-gb", "500M", "--slots", "3"];
+    let settle = ("MEMGATE_SETTLE_MS", "5000");
+    let old = env
+        .memgate()
+        .env(settle.0, settle.1)
+        .args(opts)
+        .args(["--", "sh", "-c", "sleep 2; echo old-done >> log"])
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    env.running(1);
+    let new = env
+        .memgate()
+        .env(settle.0, settle.1)
+        .args(opts)
+        .args(["--", "sleep", "30"])
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    env.running(2);
+    env.set_available_mb(100);
+    let out = finish(new);
+    env.set_available_mb(32_768);
+    assert_eq!(code(&out), 137);
+    assert!(stderr(&out).contains("under the floor"), "{}", stderr(&out));
+    let out = finish(old);
+    assert_eq!(code(&out), 0, "the oldest job survives: {}", stderr(&out));
+    assert_eq!(env.log(), vec!["old-done"]);
+}
+
+#[test]
+fn retry_requeues_after_a_pressure_kill() {
+    let env = Env::new();
+    let settle = ("MEMGATE_SETTLE_MS", "5000");
+    let old = env
+        .memgate()
+        .env(settle.0, settle.1)
+        .args(["run", "--floor-gb", "500M", "--", "sleep", "2"])
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    env.running(1);
+    let new = env
+        .memgate()
+        .env(settle.0, settle.1)
+        .args([
+            "run",
+            "--floor-gb",
+            "500M",
+            "--retry",
+            "1",
+            "--",
+            "sh",
+            "-c",
+            "echo try >> log; sleep 1",
+        ])
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    env.running(2);
+    env.set_available_mb(100);
+    // Killed and back in the queue (it can't start again under the floor).
+    env.queued(1);
+    env.set_available_mb(32_768);
+    let out = finish(new);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert!(stderr(&out).contains("re-queued"), "{}", stderr(&out));
+    assert_eq!(env.log(), vec!["try", "try"]);
+    assert_eq!(code(&finish(old)), 0);
+}
+
+#[test]
+fn batch_parallel_and_sequential() {
+    let env = Env::new();
+    let list = format!("# four jobs\n{LOGGED_JOB}\n{LOGGED_JOB}\n\n{LOGGED_JOB}\n{LOGGED_JOB}\n");
+    fs::write(env.path("jobs.txt"), &list).unwrap();
+    let out = env.run(&["batch", "--slots", "8", "-j", "2", "jobs.txt"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("4 ok, 0 failed, 0 not run"),
+        "{}",
+        stderr(&out)
+    );
+    let log = env.log();
+    assert_eq!(log.len(), 8);
+    assert_eq!(max_overlap(&log), 2, "{log:?}");
+
+    fs::remove_file(env.path("log")).unwrap();
+    let out = env.run(&["batch", "--slots", "8", "--seq", "jobs.txt"]);
+    assert_eq!(code(&out), 0);
+    assert_eq!(max_overlap(&env.log()), 1);
+}
+
+#[test]
+fn batch_slots_are_shared_with_other_jobs() {
+    let env = Env::new();
+    fs::write(
+        env.path("jobs.txt"),
+        format!("{LOGGED_JOB}\n{LOGGED_JOB}\n{LOGGED_JOB}\n"),
+    )
+    .unwrap();
+    let other = env.spawn(&["run", "--slots", "2", "--", "sh", "-c", LOGGED_JOB]);
+    env.running(1);
+    let out = env.run(&["batch", "--slots", "2", "-j", "3", "jobs.txt"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert_eq!(code(&finish(other)), 0);
+    assert!(max_overlap(&env.log()) <= 2, "{:?}", env.log());
+}
+
+#[test]
+fn batch_fails_fast_unless_keep_going() {
+    let env = Env::new();
+    fs::write(
+        env.path("jobs.txt"),
+        "echo a >> log\nexit 3\necho c >> log\n",
+    )
+    .unwrap();
+    let out = env.run(&["batch", "--seq", "jobs.txt"]);
+    assert_eq!(code(&out), 1);
+    let err = stderr(&out);
+    assert!(err.contains("1 ok, 1 failed, 1 not run"), "{err}");
+    assert!(err.contains("exit 3"), "{err}");
+    assert_eq!(env.log(), vec!["a"]);
+
+    fs::remove_file(env.path("log")).unwrap();
+    let out = env.run(&["batch", "--seq", "--keep-going", "jobs.txt"]);
+    assert_eq!(code(&out), 1);
+    assert!(
+        stderr(&out).contains("2 ok, 1 failed, 0 not run"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(env.log(), vec!["a", "c"]);
+}
+
+#[test]
+fn batch_reads_stdin() {
+    let env = Env::new();
+    let mut child = env
+        .memgate()
+        .args(["batch", "-"])
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"echo one >> log\necho two >> log\n")
+        .unwrap();
+    let out = finish(child);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let mut log = env.log();
+    log.sort();
+    assert_eq!(log, vec!["one", "two"]);
+}
+
+#[test]
+fn status_json_shape() {
+    let env = Env::new();
+    let v = env.status();
+    assert_eq!(v["available_bytes"], 32_768u64 << 20);
+    assert_eq!(v["total_bytes"], 65_536u64 << 20);
+    assert!(v["settings"]["slots"].as_u64().unwrap() >= 1);
+    assert_eq!(v["running"], Value::Array(vec![]));
+    assert_eq!(v["queued"], Value::Array(vec![]));
+
+    let job = env.spawn(&["run", "--slots", "1", "--", &alloc(), "8", "1.5"]);
+    env.running(1);
+    let waiter = env.spawn(&["run", "--slots", "1", "--exclusive", "--", "true"]);
+    let v = env.queued(1);
+    let r = &v["running"][0];
+    for key in [
+        "id",
+        "pid",
+        "child_pid",
+        "command",
+        "cwd",
+        "started_ms",
+        "rss_bytes",
+        "peak_bytes",
+        "reserve_bytes",
+    ] {
+        assert!(r.get(key).is_some(), "running entry lacks {key}: {r}");
+    }
+    assert!(r["command"].as_str().unwrap().ends_with("alloc 8 1.5"));
+    assert_eq!(r["state"], "running");
+    let q = &v["queued"][0];
+    assert_eq!(q["position"], 1);
+    assert_eq!(q["exclusive"], true);
+    assert_eq!(q["command"], "true");
+    let rss = env.wait_status("rss", |v| {
+        v["running"][0]["rss_bytes"].as_u64().unwrap_or(0) > 4 << 20
+    });
+    assert!(rss["running"][0]["rss_bytes"].as_u64().unwrap() < 64 << 20);
+
+    let text = env.run(&["status"]);
+    let text = String::from_utf8_lossy(&text.stdout).into_owned();
+    assert!(
+        text.contains("running:") && text.contains("queued:"),
+        "{text}"
+    );
+    assert_eq!(code(&finish(job)), 0);
+    assert_eq!(code(&finish(waiter)), 0);
+}
+
+#[test]
+fn stale_entry_of_a_killed_memgate_is_reclaimed() {
+    let env = Env::new();
+    let mut gate = env.spawn(&[
+        "run",
+        "--slots",
+        "1",
+        "--",
+        "sh",
+        "-c",
+        "sleep 300 & echo $! > bg.pid; wait",
+    ]);
+    let bg = read_pid(&env.path("bg.pid"));
+    env.running(1);
+    gate.kill().unwrap(); // SIGKILL: memgate gets no chance to clean up
+    gate.wait().unwrap();
+    // The next memgate to open the ledger drops the entry and kills the leftovers.
+    env.running(0);
+    assert_gone(bg);
+    let t0 = Instant::now();
+    assert_eq!(code(&env.run(&["run", "--slots", "1", "--", "true"])), 0);
+    assert!(
+        t0.elapsed() < Duration::from_secs(5),
+        "the slot was free again"
+    );
+}
+
+#[test]
+fn nested_memgate_does_not_take_a_second_slot() {
+    let env = Env::new();
+    let inner = format!(
+        "{} run --slots 1 -- sh -c 'exit 5'",
+        env!("CARGO_BIN_EXE_memgate")
+    );
+    let out = env.run(&["run", "--slots", "1", "--", "sh", "-c", &inner]);
+    assert_eq!(code(&out), 5, "{}", stderr(&out));
+}
+
+#[test]
+fn config_file_and_env_precedence() {
+    let env = Env::new();
+    fs::write(env.path("config.toml"), "slots = 3\nmax_gb = 20M\n").unwrap();
+    let with_config = |c: &mut Command| {
+        c.env("MEMGATE_CONFIG", env.path("config.toml"));
+    };
+    let mut c = env.memgate();
+    with_config(&mut c);
+    let v: Value =
+        serde_json::from_slice(&c.args(["status", "--json"]).output().unwrap().stdout).unwrap();
+    assert_eq!(v["settings"]["slots"], 3);
+
+    let mut c = env.memgate();
+    with_config(&mut c);
+    let v: Value = serde_json::from_slice(
+        &c.env("MEMGATE_SLOTS", "5")
+            .args(["status", "--json"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(v["settings"]["slots"], 5, "env beats the file");
+
+    // The file's 20 MB cap applies; a flag raises it.
+    let mut c = env.memgate();
+    with_config(&mut c);
+    let out = c
+        .args(["run", "--", &alloc(), "64", "30"])
+        .output()
+        .unwrap();
+    assert_eq!(code(&out), 137);
+    let mut c = env.memgate();
+    with_config(&mut c);
+    let out = c
+        .args(["run", "--max-gb", "1G", "--", &alloc(), "8", "0"])
+        .output()
+        .unwrap();
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+}
