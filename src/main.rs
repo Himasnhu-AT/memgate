@@ -1,6 +1,15 @@
 //! memgate: run commands without letting them exhaust the machine's memory,
 //! coordinated machine-wide across every terminal and agent that uses it.
 
+/// Like `eprintln!`, but never panics: a closed stderr must not take
+/// memgate down while it is supervising a job.
+macro_rules! note {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
+
 mod batch;
 mod cli;
 mod config;
@@ -71,14 +80,14 @@ fn run(a: RunArgs) -> i32 {
     let settings = match config::load(&a.guard.overrides(), quiet) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("memgate: {e}");
+            note!("memgate: {e}");
             return 2;
         }
     };
     let store = match open_store() {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("memgate: {e}");
+            note!("memgate: {e}");
             return 1;
         }
     };
@@ -103,7 +112,7 @@ fn run(a: RunArgs) -> i32 {
             Some(Killed::Pressure) => "killed for low memory, ",
             None => "",
         };
-        eprintln!(
+        note!(
             "memgate: peak {}, {how}exit {}, {}",
             fmt_size(out.peak),
             out.code,

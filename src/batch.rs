@@ -40,27 +40,27 @@ pub fn main(a: BatchArgs) -> i32 {
     let settings = match config::load(&a.guard.overrides(), quiet) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("memgate: {e}");
+            note!("memgate: {e}");
             return 2;
         }
     };
     let commands = match read_input(&a) {
         Ok(t) => parse_commands(&t),
         Err(e) => {
-            eprintln!("memgate: {e}");
+            note!("memgate: {e}");
             return 2;
         }
     };
     if commands.is_empty() {
         if !quiet {
-            eprintln!("memgate: batch: no commands");
+            note!("memgate: batch: no commands");
         }
         return 0;
     }
     let store = match crate::open_store() {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("memgate: {e}");
+            note!("memgate: {e}");
             return 1;
         }
     };
@@ -121,7 +121,7 @@ pub fn main(a: BatchArgs) -> i32 {
         .count();
     let failed = commands.len() - ok - not_run;
     if !quiet {
-        eprintln!(
+        note!(
             "memgate: batch: {ok} ok, {failed} failed, {not_run} not run ({})",
             fmt_dur(t0.elapsed())
         );
@@ -135,7 +135,7 @@ pub fn main(a: BatchArgs) -> i32 {
                 ),
                 _ => format!("{:<12} {:>7}  {:>8}", "not run", "", ""),
             };
-            eprintln!("  {line}  {cmd}");
+            note!("  {line}  {cmd}");
         }
     }
     if let Some(sig) = signals::received() {

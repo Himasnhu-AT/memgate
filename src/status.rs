@@ -143,21 +143,21 @@ pub fn main(a: StatusArgs) -> i32 {
     let settings = match config::load(&Overrides::default(), false) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("memgate: {e}");
+            note!("memgate: {e}");
             return 2;
         }
     };
     let store = match crate::open_store() {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("memgate: {e}");
+            note!("memgate: {e}");
             return 1;
         }
     };
     let ledger = match store.read() {
         Ok(l) => l,
         Err(e) => {
-            eprintln!("memgate: cannot read the ledger: {e}");
+            note!("memgate: cannot read the ledger: {e}");
             return 1;
         }
     };

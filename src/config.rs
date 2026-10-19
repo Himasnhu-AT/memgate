@@ -230,7 +230,7 @@ pub fn load(o: &Overrides, quiet: bool) -> Result<Settings, String> {
             let (map, warnings) = parse_file(&text);
             if !quiet {
                 for w in warnings {
-                    eprintln!("memgate: {}: {w}", path.display());
+                    note!("memgate: {}: {w}", path.display());
                 }
             }
             file = map;

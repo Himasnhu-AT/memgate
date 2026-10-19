@@ -331,7 +331,7 @@ impl Store {
             Ok(bytes) if !bytes.is_empty() => serde_json::from_slice(&bytes).unwrap_or_else(|e| {
                 let bad = self.dir.join("ledger.json.corrupt");
                 let _ = fs::rename(&path, &bad);
-                eprintln!(
+                note!(
                     "memgate: the ledger was unreadable ({e}); moved it to {} and started a new one",
                     bad.display()
                 );
@@ -365,7 +365,7 @@ fn reap_orphans(e: &Entry) {
     let members = tree::members(&procs, pid);
     if !members.is_empty() {
         tree::signal(pid, &members, libc::SIGKILL);
-        eprintln!(
+        note!(
             "memgate: killed {} leftover process(es) of `{}`, whose memgate exited",
             members.len(),
             e.command

@@ -40,12 +40,12 @@ pub struct JobSpec {
 impl JobSpec {
     fn say(&self, msg: &str) {
         if !self.quiet {
-            eprintln!("{}: {msg}", self.prefix);
+            note!("{}: {msg}", self.prefix);
         }
     }
 
     fn warn(&self, msg: &str) {
-        eprintln!("{}: {msg}", self.prefix);
+        note!("{}: {msg}", self.prefix);
     }
 }
 
