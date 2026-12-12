@@ -46,6 +46,7 @@ pub fn report(
                 "peak_bytes": e.peak.max(live_rss(e, procs)),
                 "reserve_bytes": e.reserve,
                 "slots": e.slots,
+                "gpu": e.gpu,
             })
         })
         .collect();
@@ -63,6 +64,7 @@ pub fn report(
                 "exclusive": e.exclusive,
                 "queued_ms": e.queued_ms,
                 "reserve_bytes": e.reserve,
+                "gpu": e.gpu,
             })
         })
         .collect();
@@ -73,6 +75,8 @@ pub fn report(
         "available_bytes": available,
         "settings": {
             "slots": s.slots,
+            "gpu_slots": s.gpu_slots,
+            "gpu_running": l.running().iter().filter(|e| e.gpu).count(),
             "max_bytes": s.max,
             "floor_bytes": s.floor,
             "start_bytes": s.start,
@@ -98,6 +102,10 @@ fn print_text(l: &Ledger, s: &Settings, total: u64, available: u64, procs: &[Pro
         running.len(),
         s.slots
     );
+    let gpu_busy = running.iter().filter(|e| e.gpu).count();
+    if gpu_busy > 0 || l.queue().iter().any(|e| e.gpu) {
+        println!("gpu lane: {gpu_busy} of {} slots in use", s.gpu_slots);
+    }
     if running.is_empty() && l.queue().is_empty() {
         println!("no jobs");
         return;
@@ -107,7 +115,7 @@ fn print_text(l: &Ledger, s: &Settings, total: u64, available: u64, procs: &[Pro
         for e in &running {
             let rss = live_rss(e, procs);
             println!(
-                "  [{}] pid {:<7} rss {:>9}  peak {:>9}  {:>7}  {}{}{}",
+                "  [{}] pid {:<7} rss {:>9}  peak {:>9}  {:>7}  {}{}{}{}",
                 e.id,
                 e.owner_pid,
                 fmt_size(rss),
@@ -115,6 +123,7 @@ fn print_text(l: &Ledger, s: &Settings, total: u64, available: u64, procs: &[Pro
                 e.started_ms.map(ago).unwrap_or_default(),
                 e.command,
                 if e.exclusive { "  [exclusive]" } else { "" },
+                if e.gpu { "  [gpu]" } else { "" },
                 if e.state == crate::ledger::State::Killing {
                     "  [stopping]"
                 } else {
@@ -128,13 +137,14 @@ fn print_text(l: &Ledger, s: &Settings, total: u64, available: u64, procs: &[Pro
         println!("queued:");
         for (i, e) in queue.iter().enumerate() {
             println!(
-                "  {}. [{}] pid {:<7} waiting {:>7}  {}{}",
+                "  {}. [{}] pid {:<7} waiting {:>7}  {}{}{}",
                 i + 1,
                 e.id,
                 e.owner_pid,
                 ago(e.queued_ms),
                 e.command,
                 if e.exclusive { "  [exclusive]" } else { "" },
+                if e.gpu { "  [gpu]" } else { "" },
             );
         }
     }
@@ -200,6 +210,7 @@ mod tests {
             peak: 456,
             kill_request: None,
             slots: 1,
+            gpu: id == 1,
         };
         let l = Ledger {
             entries: vec![
@@ -219,6 +230,10 @@ mod tests {
         assert_eq!(v["running"][0]["rss_bytes"], 123);
         assert_eq!(v["running"][0]["peak_bytes"], 456);
         assert_eq!(v["running"][0]["state"], "running");
+        assert_eq!(v["running"][0]["gpu"], true);
+        assert_eq!(v["settings"]["gpu_slots"], 1);
+        assert_eq!(v["settings"]["gpu_running"], 1);
+        assert_eq!(v["queued"][0]["gpu"], false);
         let q = v["queued"].as_array().unwrap();
         assert_eq!(q.len(), 2);
         assert_eq!(q[0]["id"], 2, "queue is in ticket order");

@@ -1,4 +1,5 @@
-//! macOS: sysctl and libproc.
+//! macOS: sysctl and libproc. Per-process memory is the physical footprint
+//! (`proc_pid_rusage`), at least the resident size.
 
 use std::ffi::CString;
 use std::mem::{size_of, zeroed};
@@ -86,6 +87,23 @@ fn resident(pid: i32) -> u64 {
     }
 }
 
+/// The process's physical footprint (`ri_phys_footprint`, what Activity
+/// Monitor shows as "Memory"), which includes GPU allocations. `None` for
+/// processes we may not inspect.
+fn footprint(pid: i32) -> Option<u64> {
+    // SAFETY: rusage_info_v2 is plain data; proc_pid_rusage fills it for
+    // flavor RUSAGE_INFO_V2 and returns 0 on success.
+    unsafe {
+        let mut info: libc::rusage_info_v2 = zeroed();
+        let r = libc::proc_pid_rusage(
+            pid,
+            libc::RUSAGE_INFO_V2,
+            (&mut info as *mut libc::rusage_info_v2).cast(),
+        );
+        (r == 0).then_some(info.ri_phys_footprint)
+    }
+}
+
 fn start_of(info: &libc::proc_bsdinfo) -> u64 {
     info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec
 }
@@ -115,7 +133,7 @@ pub fn processes() -> Vec<Proc> {
                 pid,
                 ppid: info.pbi_ppid as i32,
                 pgid: info.pbi_pgid as i32,
-                rss: resident(pid),
+                rss: super::memory_reading(resident(pid), footprint(pid)),
                 start: start_of(&info),
             })
         })

@@ -255,6 +255,90 @@ fn exit_code_passes_through() {
 }
 
 #[test]
+fn gpu_jobs_take_turns_on_the_gpu_lane() {
+    let env = Env::new();
+    let job = "echo start >> log; sleep 0.8; echo end >> log";
+    // Three normal slots are free, so only the GPU lane can make the second wait.
+    let a = env.spawn(&["run", "--slots", "3", "--gpu", "--", "sh", "-c", job]);
+    env.running(1);
+    // The second one is marked as a GPU job by the environment instead of the flag.
+    let b = env
+        .memgate()
+        .env("MEMGATE_GPU", "1")
+        .args(["run", "--slots", "3", "--", "sh", "-c", job])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let v = env.queued(1);
+    assert_eq!(v["running"][0]["gpu"], true);
+    assert_eq!(v["queued"][0]["gpu"], true);
+    assert_eq!(v["settings"]["gpu_slots"], 1);
+    assert_eq!(v["settings"]["gpu_running"], 1);
+    let text = env.run(&["status"]);
+    let text = String::from_utf8_lossy(&text.stdout).into_owned();
+    assert!(
+        text.contains("gpu lane: 1 of 1") && text.contains("[gpu]"),
+        "{text}"
+    );
+
+    assert_eq!(code(&finish(a)), 0);
+    let out = finish(b);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("1 of 1 GPU slots busy"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(max_overlap(&env.log()), 1, "{:?}", env.log());
+}
+
+#[test]
+fn gpu_slots_setting_lets_more_gpu_jobs_run_together() {
+    let env = Env::new();
+    let job = "echo start >> log; sleep 0.8; echo end >> log";
+    let args = [
+        "run",
+        "--slots",
+        "3",
+        "--gpu",
+        "--gpu-slots",
+        "2",
+        "--",
+        "sh",
+        "-c",
+        job,
+    ];
+    let a = env.spawn(&args);
+    let b = env.spawn(&args);
+    env.running(2);
+    assert_eq!(code(&finish(a)), 0);
+    assert_eq!(code(&finish(b)), 0);
+    assert_eq!(max_overlap(&env.log()), 2);
+}
+
+#[test]
+fn killed_at_the_time_limit() {
+    let env = Env::new();
+    let t0 = Instant::now();
+    let script = "sleep 300 & echo $! > bg.pid; wait";
+    let out = env.run(&["run", "--max-secs", "1", "--", "sh", "-c", script]);
+    assert_eq!(code(&out), 137, "{}", stderr(&out));
+    let err = stderr(&out);
+    assert!(err.contains("over the time limit of 1.0s"), "{err}");
+    assert!(err.contains("killed at its time limit"), "{err}");
+    assert!(t0.elapsed() < Duration::from_secs(10));
+    assert_gone(read_pid(&env.path("bg.pid")));
+    env.running(0);
+    // 0 means no limit, and a job that finishes in time is untouched.
+    assert_eq!(code(&env.run(&["run", "--max-secs", "0", "--", "true"])), 0);
+    assert_eq!(
+        code(&env.run(&["run", "--max-secs", "30", "--", "true"])),
+        0
+    );
+}
+
+#[test]
 fn killed_at_the_rss_cap() {
     let env = Env::new();
     let t0 = Instant::now();

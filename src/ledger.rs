@@ -63,6 +63,11 @@ pub struct Entry {
     /// The `slots` setting this job's caller used (0 if unknown).
     #[serde(default)]
     pub slots: usize,
+    /// A GPU job: counts against the machine-wide GPU lane. Older memgate
+    /// versions do not know this field and drop it when they rewrite the
+    /// ledger, so the owner writes it again on every poll.
+    #[serde(default)]
+    pub gpu: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -138,6 +143,8 @@ pub struct AdmitParams {
     /// Memory that must be free (after reservations) to start.
     pub need: u64,
     pub ramp_ms: u64,
+    /// GPU jobs allowed at once, machine-wide.
+    pub gpu_slots: usize,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -152,6 +159,7 @@ pub enum WaitReason {
     ExclusiveRunning,
     NeedsExclusive { running: usize },
     Slots { running: usize, slots: usize },
+    GpuSlots { running: usize, slots: usize },
     Memory { available: u64, need: u64 },
 }
 
@@ -164,6 +172,9 @@ impl fmt::Display for WaitReason {
                 write!(f, "exclusive job; {running} other job(s) still running")
             }
             WaitReason::Slots { running, slots } => write!(f, "{running} of {slots} slots busy"),
+            WaitReason::GpuSlots { running, slots } => {
+                write!(f, "{running} of {slots} GPU slots busy")
+            }
             WaitReason::Memory { available, need } => write!(
                 f,
                 "{} available after reservations, need {}",
@@ -184,8 +195,8 @@ pub fn outstanding(e: &Entry, now_ms: u64, ramp_ms: u64) -> u64 {
 }
 
 /// Whether waiting entry `id` may start now. Only the head of the queue is
-/// ever admitted (fair FIFO): a job that needs more memory or the whole
-/// machine is not overtaken by smaller jobs behind it.
+/// ever admitted (fair FIFO): a job that needs more memory, the whole
+/// machine or the GPU lane is not overtaken by smaller jobs behind it.
 pub fn admit(l: &Ledger, id: u64, available: u64, p: &AdmitParams, now_ms: u64) -> Decision {
     let Some(me) = l.get(id) else {
         return Decision::Wait(WaitReason::Queue { ahead: 0 });
@@ -206,6 +217,15 @@ pub fn admit(l: &Ledger, id: u64, available: u64, p: &AdmitParams, now_ms: u64) 
         return Decision::Wait(WaitReason::NeedsExclusive {
             running: running.len(),
         });
+    }
+    if me.gpu {
+        let busy = running.iter().filter(|e| e.gpu).count();
+        if busy >= p.gpu_slots {
+            return Decision::Wait(WaitReason::GpuSlots {
+                running: busy,
+                slots: p.gpu_slots,
+            });
+        }
     }
     if running.len() >= p.slots {
         return Decision::Wait(WaitReason::Slots {
@@ -412,6 +432,14 @@ mod tests {
             peak: 0,
             kill_request: None,
             slots: 2,
+            gpu: false,
+        }
+    }
+
+    fn gpu_entry(id: u64, state: State) -> Entry {
+        Entry {
+            gpu: true,
+            ..entry(id, state)
         }
     }
 
@@ -427,7 +455,67 @@ mod tests {
         slots: 2,
         need: GIB,
         ramp_ms: 60_000,
+        gpu_slots: 1,
     };
+
+    #[test]
+    fn second_gpu_job_waits_for_the_gpu_lane() {
+        let l = ledger(vec![
+            gpu_entry(1, State::Running),
+            gpu_entry(2, State::Waiting),
+        ]);
+        assert_eq!(
+            admit(&l, 2, 8 * GIB, &P, 0),
+            Decision::Wait(WaitReason::GpuSlots {
+                running: 1,
+                slots: 1
+            })
+        );
+        let two = AdmitParams { gpu_slots: 2, ..P };
+        assert_eq!(admit(&l, 2, 8 * GIB, &two, 0), Decision::Admit);
+    }
+
+    #[test]
+    fn gpu_job_still_takes_a_normal_slot() {
+        let l = ledger(vec![
+            entry(1, State::Running),
+            entry(2, State::Running),
+            gpu_entry(3, State::Waiting),
+        ]);
+        assert_eq!(
+            admit(&l, 3, 8 * GIB, &P, 0),
+            Decision::Wait(WaitReason::Slots {
+                running: 2,
+                slots: 2
+            })
+        );
+    }
+
+    #[test]
+    fn cpu_jobs_ignore_the_gpu_lane() {
+        let l = ledger(vec![gpu_entry(1, State::Running), entry(2, State::Waiting)]);
+        assert_eq!(admit(&l, 2, 8 * GIB, &P, 0), Decision::Admit);
+        // A GPU job being stopped still holds the lane until it is gone.
+        let l = ledger(vec![
+            gpu_entry(1, State::Killing),
+            gpu_entry(2, State::Waiting),
+        ]);
+        assert!(matches!(
+            admit(&l, 2, 8 * GIB, &P, 0),
+            Decision::Wait(WaitReason::GpuSlots { .. })
+        ));
+    }
+
+    #[test]
+    fn entries_written_by_older_versions_are_not_gpu() {
+        let old = r#"{"id":4,"owner_pid":1,"owner_start":2,"state":"running","command":"x","queued_ms":0}"#;
+        let e: Entry = serde_json::from_str(old).unwrap();
+        assert!(!e.gpu);
+        // And a new entry's extra field is ignored by a reader that lacks it
+        // (serde's default for unknown fields), so both versions can share the file.
+        let json = serde_json::to_string(&gpu_entry(5, State::Running)).unwrap();
+        assert!(json.contains("\"gpu\":true"));
+    }
 
     #[test]
     fn only_the_head_of_the_queue_is_admitted() {

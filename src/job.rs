@@ -55,6 +55,8 @@ pub enum Killed {
     Cap,
     /// The machine fell under `--floor-gb` and this was the newest job.
     Pressure,
+    /// The job ran longer than `--max-secs`.
+    Timeout,
 }
 
 #[derive(Debug, Clone)]
@@ -185,6 +187,7 @@ impl<'a> Gate<'a> {
             peak: 0,
             kill_request: None,
             slots: spec.settings.slots,
+            gpu: spec.settings.gpu,
         };
         let (id, others) = store.with(|l| {
             let id = l.next_id.max(1);
@@ -226,6 +229,7 @@ impl<'a> Gate<'a> {
             slots: s.slots,
             need: s.start.max(s.floor),
             ramp_ms: s.ramp.as_millis() as u64,
+            gpu_slots: s.gpu_slots,
         };
         let since = Instant::now();
         let mut shown: Option<std::mem::Discriminant<ledger::WaitReason>> = None;
@@ -236,7 +240,8 @@ impl<'a> Gate<'a> {
             let available = sys::available_memory();
             let now = now_ms();
             let decision = self.store.with(|l| {
-                self.entry(l);
+                // An older memgate may have rewritten the entry without its gpu flag.
+                self.entry(l).gpu = self.template.gpu;
                 let d = ledger::admit(l, self.id, available, &params, now);
                 if d == Decision::Admit {
                     let e = self.entry(l);
@@ -287,6 +292,7 @@ impl<'a> Gate<'a> {
                 let e = self.entry(l);
                 e.rss = rss;
                 e.peak = peak;
+                e.gpu = self.template.gpu;
                 let mut mine = e.kill_request.take();
                 if mine.is_none() && available < s.floor {
                     if let Some(victim) = ledger::pressure_victim(l, now, settle) {
@@ -448,7 +454,8 @@ fn supervise(gate: Option<&Gate>, spec: &JobSpec) -> RunResult {
     let mut hard_killed = false;
     // Start at 0 so a signal that arrived while we were spawning is forwarded too.
     let mut seen_signals = 0;
-    let mut next_check = Instant::now();
+    let started = Instant::now();
+    let mut next_check = started;
 
     let status = loop {
         match poll_child(pid) {
@@ -482,6 +489,23 @@ fn supervise(gate: Option<&Gate>, spec: &JobSpec) -> RunResult {
             }
         }
 
+        if deadline.is_none() {
+            if let Some(limit) = s.max_secs.filter(|l| now.duration_since(started) >= *l) {
+                if let Some(g) = gate {
+                    g.mark_killing();
+                }
+                spec.warn(&format!(
+                    "killing `{}`: it ran for {}, over the time limit of {}",
+                    spec.label,
+                    fmt_dur(now.duration_since(started)),
+                    fmt_dur(limit)
+                ));
+                res.killed = Some(Killed::Timeout);
+                tree::signal(pid, &tree::current_with(pid, &members), libc::SIGTERM);
+                deadline = Some(now + s.grace);
+            }
+        }
+
         if now >= next_check {
             next_check = now + s.poll;
             let current = tree::members(&sys::processes(), pid);
@@ -496,7 +520,7 @@ fn supervise(gate: Option<&Gate>, spec: &JobSpec) -> RunResult {
                     reason = Some((
                         Killed::Cap,
                         format!(
-                            "its RSS {} is over the cap of {}",
+                            "its memory {} is over the cap of {}",
                             fmt_size(rss),
                             fmt_size(s.max)
                         ),

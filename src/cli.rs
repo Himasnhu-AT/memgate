@@ -31,7 +31,7 @@ Examples:
 
 Exit codes:
   N      the command's own exit code
-  137    memgate killed the command (over --max-gb, or the machine fell under --floor-gb)
+  137    memgate killed the command (over --max-gb, past --max-secs, or the machine fell under --floor-gb)
   128+N  stopped by signal N (130 for Ctrl-C), while queued or running
   127    the command was not found; 126: it could not be run
   2      usage or configuration error
@@ -43,6 +43,7 @@ Examples:
   memgate run -- cargo test --workspace
   memgate run --max-gb 12 --jobs 2 -- cargo build --release
   memgate run --exclusive --retry 2 -- cargo bench
+  memgate run --gpu --max-secs 1800 -- cargo run --release --bin gpu_bench
   memgate -- make -j8                     (shorthand for `memgate run -- ...`)
 
 Exit code: the command's own, 137 if memgate killed it, 128+N after signal N,
@@ -118,6 +119,18 @@ pub struct SettingsArgs {
     #[arg(long, value_name = "N")]
     pub retry: Option<u32>,
 
+    /// This job uses the GPU: it takes one of the machine-wide GPU slots (see --gpu-slots) as well as a normal slot [env: MEMGATE_GPU]
+    #[arg(long)]
+    pub gpu: bool,
+
+    /// GPU jobs allowed at once, machine-wide [default: 1]
+    #[arg(long, value_name = "N", value_parser = parse_count)]
+    pub gpu_slots: Option<usize>,
+
+    /// Kill the job after it has run SECS seconds (wall clock); 0 = no limit [default: none]
+    #[arg(long, value_name = "SECS", value_parser = parse_secs)]
+    pub max_secs: Option<f64>,
+
     /// Set CARGO_BUILD_JOBS, even if already set [default: 1 per 4G of RAM, at most the CPU count, only if unset]
     #[arg(long, value_name = "N", value_parser = parse_count, conflicts_with = "no_env")]
     pub jobs: Option<usize>,
@@ -157,6 +170,9 @@ impl SettingsArgs {
             test_threads: self.test_threads,
             env: self.no_env.then_some(false),
             retry: self.retry,
+            gpu: self.gpu.then_some(true),
+            gpu_slots: self.gpu_slots,
+            max_secs: self.max_secs,
         }
     }
 }
@@ -342,6 +358,32 @@ mod tests {
                 .env,
             Some(false)
         );
+    }
+
+    #[test]
+    fn gpu_and_time_limit_flags() {
+        let r = run(&[
+            "memgate",
+            "run",
+            "--gpu",
+            "--gpu-slots",
+            "2",
+            "--max-secs",
+            "90",
+            "--",
+            "x",
+        ]);
+        let o = r.guard.settings.overrides();
+        assert_eq!(o.gpu, Some(true));
+        assert_eq!(o.gpu_slots, Some(2));
+        assert_eq!(o.max_secs, Some(90.0));
+        let o = run(&["memgate", "x"]).guard.settings.overrides();
+        assert_eq!(
+            o.gpu, None,
+            "unset leaves the environment and config in charge"
+        );
+        assert!(parse(&["memgate", "run", "--gpu-slots", "0", "--", "x"]).is_err());
+        assert!(parse(&["memgate", "run", "--max-secs", "soon", "--", "x"]).is_err());
     }
 
     #[test]

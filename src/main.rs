@@ -119,6 +119,7 @@ fn run(a: RunArgs) -> i32 {
         let how = match out.killed {
             Some(Killed::Cap) => "killed at its cap, ",
             Some(Killed::Pressure) => "killed for low memory, ",
+            Some(Killed::Timeout) => "killed at its time limit, ",
             None => "",
         };
         note!(

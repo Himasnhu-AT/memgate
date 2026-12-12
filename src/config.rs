@@ -25,6 +25,9 @@ pub struct Overrides {
     pub test_threads: Option<usize>,
     pub env: Option<bool>,
     pub retry: Option<u32>,
+    pub gpu: Option<bool>,
+    pub gpu_slots: Option<usize>,
+    pub max_secs: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -52,6 +55,12 @@ pub struct Settings {
     pub env_defaults: bool,
     /// Re-queues after a machine-pressure kill.
     pub retry: u32,
+    /// This job uses the GPU: it takes one of the machine-wide GPU slots.
+    pub gpu: bool,
+    /// GPU jobs allowed at once, machine-wide.
+    pub gpu_slots: usize,
+    /// Kill a job that has been running this long (wall clock); `None` = no limit.
+    pub max_secs: Option<Duration>,
     /// `--jobs` / `--test-threads` were given on the command line: they
     /// override inherited variables. Other sources only fill unset ones.
     pub jobs_forced: bool,
@@ -102,6 +111,18 @@ pub const KEYS: &[(&str, &str)] = &[
         "retry",
         "Re-queue a job up to this many times after a low-memory kill.",
     ),
+    (
+        "gpu",
+        "Mark jobs as GPU jobs: they take one of the machine-wide gpu_slots.",
+    ),
+    (
+        "gpu_slots",
+        "GPU jobs allowed at once, machine-wide (each also takes a normal slot).",
+    ),
+    (
+        "max_secs",
+        "Kill a job after it has run this many seconds (0 means no limit).",
+    ),
 ];
 
 impl Settings {
@@ -126,6 +147,9 @@ impl Settings {
             test_threads: ((gb / 6.0) as usize).clamp(1, cpus),
             env_defaults: true,
             retry: 0,
+            gpu: false,
+            gpu_slots: 1,
+            max_secs: None,
             jobs_forced: false,
             test_threads_forced: false,
         }
@@ -324,6 +348,14 @@ fn secs_shown(s: &f64) -> String {
     format!("{s}s")
 }
 
+fn secs_or_none(s: &f64) -> String {
+    if *s > 0.0 {
+        secs_shown(s)
+    } else {
+        "none".to_string()
+    }
+}
+
 /// Merges flags, environment, profile, config file and defaults.
 pub fn resolve(
     o: &Overrides,
@@ -387,6 +419,9 @@ pub fn resolve(
     )?;
     let env_defaults = src.pick("env", o.env, true, parse_bool, plain)?;
     let retry = src.pick("retry", o.retry, 0, parse_retry, plain)?;
+    let gpu = src.pick("gpu", o.gpu, false, parse_bool, plain)?;
+    let gpu_slots = src.pick("gpu_slots", o.gpu_slots, d.gpu_slots, parse_count, plain)?;
+    let max_secs = src.pick("max_secs", o.max_secs, 0.0, parse_secs, secs_or_none)?;
 
     let poll_ms = match env("MEMGATE_POLL_MS") {
         Some(v) => v
@@ -419,6 +454,9 @@ pub fn resolve(
             test_threads,
             env_defaults,
             retry,
+            gpu,
+            gpu_slots,
+            max_secs: (max_secs > 0.0).then(|| Duration::from_secs_f64(max_secs)),
             jobs_forced: o.jobs.is_some(),
             test_threads_forced: o.test_threads.is_some(),
         },
@@ -552,6 +590,9 @@ pub fn default_file(m: Machine) -> String {
         ("test_threads", d.test_threads.to_string()),
         ("env", "true".to_string()),
         ("retry", "0".to_string()),
+        ("gpu", "false".to_string()),
+        ("gpu_slots", d.gpu_slots.to_string()),
+        ("max_secs", "0".to_string()),
     ]
     .into_iter()
     .collect();
@@ -761,6 +802,58 @@ mod tests {
         );
         assert_eq!(r.settings.slots, 3, "MEMGATE_ wins over the legacy name");
         assert_eq!(r.settings.jobs, 6, "only the four old names are read");
+    }
+
+    #[test]
+    fn gpu_settings_default_off_and_come_from_every_source() {
+        let r = resolve(
+            &Overrides::default(),
+            &no_env,
+            &FileConfig::default(),
+            None,
+            MAC24,
+        )
+        .unwrap();
+        assert!(!r.settings.gpu);
+        assert_eq!(r.settings.gpu_slots, 1);
+        assert_eq!(r.settings.max_secs, None);
+
+        let f = file("gpu_slots = 2\n[profile.metal]\ngpu = true\nmax_secs = 600\n");
+        let r = resolve(&Overrides::default(), &no_env, &f, Some("metal"), MAC24).unwrap();
+        assert!(r.settings.gpu, "a profile can mark its jobs as GPU jobs");
+        assert_eq!(r.settings.gpu_slots, 2);
+        assert_eq!(r.settings.max_secs, Some(Duration::from_secs(600)));
+        assert_eq!(r.source("gpu"), Some(&Source::Profile("metal".into())));
+
+        let env = |k: &str| (k == "MEMGATE_GPU").then(|| "1".to_string());
+        let r = resolve(
+            &Overrides::default(),
+            &env,
+            &FileConfig::default(),
+            None,
+            MAC24,
+        )
+        .unwrap();
+        assert!(r.settings.gpu, "MEMGATE_GPU=1");
+        assert_eq!(r.source("gpu"), Some(&Source::Env("MEMGATE_GPU".into())));
+
+        let flags = Overrides {
+            gpu: Some(true),
+            gpu_slots: Some(3),
+            max_secs: Some(30.0),
+            ..Default::default()
+        };
+        let r = resolve(&flags, &no_env, &FileConfig::default(), None, MAC24).unwrap();
+        assert!(r.settings.gpu && r.settings.gpu_slots == 3);
+        assert_eq!(r.settings.max_secs, Some(Duration::from_secs(30)));
+
+        let f = file("max_secs = 0\n");
+        let r = resolve(&Overrides::default(), &no_env, &f, None, MAC24).unwrap();
+        assert_eq!(r.settings.max_secs, None, "0 means no limit");
+
+        let f = file("gpu_slots = 0\n");
+        let err = resolve(&Overrides::default(), &no_env, &f, None, MAC24).unwrap_err();
+        assert!(err.contains("gpu_slots"), "{err}");
     }
 
     #[test]

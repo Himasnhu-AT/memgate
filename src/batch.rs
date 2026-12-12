@@ -152,6 +152,7 @@ fn status_word(o: &Outcome) -> String {
     match o.killed {
         Some(Killed::Cap) => "killed (cap)".into(),
         Some(Killed::Pressure) => "killed (low)".into(),
+        Some(Killed::Timeout) => "killed (time)".into(),
         None if o.interrupted => "interrupted".into(),
         None if o.code == 0 => "ok".into(),
         None => format!("exit {}", o.code),

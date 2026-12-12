@@ -28,8 +28,20 @@ pub struct Proc {
     pub pid: i32,
     pub ppid: i32,
     pub pgid: i32,
+    /// Memory in use: resident size, or on macOS the larger of that and the
+    /// physical footprint (see `memory_reading`).
     pub rss: u64,
     pub start: u64,
+}
+
+/// The memory figure memgate uses for a process, from its resident size and
+/// (macOS) its physical footprint. The footprint also counts compressed
+/// pages and IOAccelerator allocations, which is where Metal buffers live in
+/// unified memory and never show in the resident size; compression can make
+/// it the smaller of the two, so the larger is taken.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn memory_reading(resident: u64, footprint: Option<u64>) -> u64 {
+    resident.max(footprint.unwrap_or(0))
 }
 
 fn fake_mb(var: &str) -> Option<u64> {
@@ -130,6 +142,49 @@ pub(crate) fn parse_meminfo(s: &str, key: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn memory_reading_takes_the_larger_of_resident_and_footprint() {
+        assert_eq!(
+            memory_reading(100, Some(300)),
+            300,
+            "GPU memory is not resident"
+        );
+        assert_eq!(
+            memory_reading(300, Some(100)),
+            300,
+            "compressed pages shrink the footprint"
+        );
+        assert_eq!(memory_reading(100, None), 100, "no footprint available");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn footprint_of_a_child_with_touched_memory_is_plausible() {
+        use std::io::{BufRead, BufReader};
+        // perl allocates and touches ~200 MB, reports it, then sleeps.
+        let mut child = std::process::Command::new("perl")
+            .args([
+                "-e",
+                "$x = 'a' x 200_000_000; $| = 1; print \"ready\\n\"; sleep 30;",
+            ])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let pid = child.id() as i32;
+        let mine = processes().into_iter().find(|p| p.pid == pid);
+        let _ = child.kill();
+        let _ = child.wait();
+        let rss = mine.expect("child listed").rss;
+        assert!(
+            rss >= 190_000_000 && rss < 600_000_000,
+            "reading {rss} is not near the 200 MB the child touched"
+        );
+    }
 
     #[test]
     fn proc_stat_with_awkward_name() {
