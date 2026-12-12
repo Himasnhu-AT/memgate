@@ -57,6 +57,8 @@ pub enum Killed {
     Pressure,
     /// The job ran longer than `--max-secs`.
     Timeout,
+    /// The hang gate stopped it: a kernel GPU-leak report, a system stall, or runaway GPU memory.
+    Hang,
 }
 
 #[derive(Debug, Clone)]
@@ -449,6 +451,16 @@ fn supervise(gate: Option<&Gate>, spec: &JobSpec) -> RunResult {
         g.set_child(pid, sys::proc_start(pid).unwrap_or(0));
     }
 
+    // Hang gate: watches for a GPU leak, a system stall and GPU memory growth.
+    let watch = if spec.gated {
+        crate::hang::subscribe(s)
+    } else {
+        None
+    };
+    if let Some(w) = &watch {
+        w.set_leader(pid);
+    }
+
     let mut members: Vec<Proc> = Vec::new();
     let mut deadline: Option<Instant> = None;
     let mut hard_killed = false;
@@ -506,6 +518,23 @@ fn supervise(gate: Option<&Gate>, spec: &JobSpec) -> RunResult {
             }
         }
 
+        if deadline.is_none() {
+            if let Some(why) = watch.as_ref().and_then(|w| w.take()) {
+                if let Some(g) = gate {
+                    g.mark_killing();
+                }
+                spec.warn(&format!("killed `{}`: {why}", spec.label));
+                res.killed = Some(Killed::Hang);
+                // The leaker may have started since the last poll.
+                let fresh = tree::members(&sys::processes(), pid);
+                if !fresh.is_empty() {
+                    members = fresh;
+                }
+                tree::signal(pid, &members, libc::SIGTERM);
+                deadline = Some(now + s.grace.min(crate::hang::HANG_GRACE));
+            }
+        }
+
         if now >= next_check {
             next_check = now + s.poll;
             let current = tree::members(&sys::processes(), pid);
@@ -514,6 +543,9 @@ fn supervise(gate: Option<&Gate>, spec: &JobSpec) -> RunResult {
                 members = current;
             }
             res.peak = res.peak.max(rss);
+            if let Some(w) = &watch {
+                w.observe_footprint(now, rss);
+            }
             if deadline.is_none() {
                 let mut reason = None;
                 if rss > s.max {

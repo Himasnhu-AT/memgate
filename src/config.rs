@@ -28,6 +28,11 @@ pub struct Overrides {
     pub gpu: Option<bool>,
     pub gpu_slots: Option<usize>,
     pub max_secs: Option<f64>,
+    pub hang_gate: Option<bool>,
+    pub stall_secs: Option<f64>,
+    pub gpu_leak_count: Option<usize>,
+    pub gpu_growth: Option<u64>,
+    pub gpu_growth_secs: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -61,6 +66,16 @@ pub struct Settings {
     pub gpu_slots: usize,
     /// Kill a job that has been running this long (wall clock); `None` = no limit.
     pub max_secs: Option<Duration>,
+    /// The hang gate (kernel GPU-leak watcher, stall detector, GPU growth guard).
+    pub hang_gate: bool,
+    /// A monitor tick later than this means the machine is hanging; zero = detector off.
+    pub stall: Duration,
+    /// Kill the job when the kernel reports a GPU resource leak of at least this count.
+    pub gpu_leak_count: u64,
+    /// A GPU job whose memory grows by more than this within `gpu_growth_window` is
+    /// runaway; 0 = guard off.
+    pub gpu_growth: u64,
+    pub gpu_growth_window: Duration,
     /// `--jobs` / `--test-threads` were given on the command line: they
     /// override inherited variables. Other sources only fill unset ones.
     pub jobs_forced: bool,
@@ -123,6 +138,26 @@ pub const KEYS: &[(&str, &str)] = &[
         "max_secs",
         "Kill a job after it has run this many seconds (0 means no limit).",
     ),
+    (
+        "hang_gate",
+        "Hang gate: kill a job on a kernel GPU-leak report, a system stall, or runaway GPU memory (default on for macOS).",
+    ),
+    (
+        "stall_secs",
+        "Hang gate: a monitor tick this many seconds late means the machine is hanging (0 turns the stall detector off).",
+    ),
+    (
+        "gpu_leak_count",
+        "Hang gate: kill a job in whose tree the kernel reports a GPU resource leak of at least this count.",
+    ),
+    (
+        "gpu_growth_gb",
+        "Hang gate: kill a GPU job whose memory grows by more than this within gpu_growth_secs (0 turns the guard off).",
+    ),
+    (
+        "gpu_growth_secs",
+        "Hang gate: the window for gpu_growth_gb.",
+    ),
 ];
 
 impl Settings {
@@ -150,6 +185,11 @@ impl Settings {
             gpu: false,
             gpu_slots: 1,
             max_secs: None,
+            hang_gate: cfg!(target_os = "macos"),
+            stall: Duration::from_secs(3),
+            gpu_leak_count: 400_000,
+            gpu_growth: 2 * GIB,
+            gpu_growth_window: Duration::from_secs(10),
             jobs_forced: false,
             test_threads_forced: false,
         }
@@ -348,6 +388,22 @@ fn secs_shown(s: &f64) -> String {
     format!("{s}s")
 }
 
+fn secs_or_off(s: &f64) -> String {
+    if *s > 0.0 {
+        secs_shown(s)
+    } else {
+        "off".to_string()
+    }
+}
+
+fn size_or_off(b: &u64) -> String {
+    if *b > 0 {
+        fmt_size(*b)
+    } else {
+        "off".to_string()
+    }
+}
+
 fn secs_or_none(s: &f64) -> String {
     if *s > 0.0 {
         secs_shown(s)
@@ -422,6 +478,35 @@ pub fn resolve(
     let gpu = src.pick("gpu", o.gpu, false, parse_bool, plain)?;
     let gpu_slots = src.pick("gpu_slots", o.gpu_slots, d.gpu_slots, parse_count, plain)?;
     let max_secs = src.pick("max_secs", o.max_secs, 0.0, parse_secs, secs_or_none)?;
+    let hang_gate = src.pick("hang_gate", o.hang_gate, d.hang_gate, parse_bool, plain)?;
+    let stall = src.pick(
+        "stall_secs",
+        o.stall_secs,
+        d.stall.as_secs_f64(),
+        parse_secs,
+        secs_or_off,
+    )?;
+    let gpu_leak_count = src.pick(
+        "gpu_leak_count",
+        o.gpu_leak_count,
+        d.gpu_leak_count as usize,
+        parse_count,
+        plain,
+    )?;
+    let gpu_growth = src.pick(
+        "gpu_growth_gb",
+        o.gpu_growth,
+        d.gpu_growth,
+        parse_size,
+        size_or_off,
+    )?;
+    let growth_secs = src.pick(
+        "gpu_growth_secs",
+        o.gpu_growth_secs,
+        d.gpu_growth_window.as_secs_f64(),
+        parse_secs,
+        secs_shown,
+    )?;
 
     let poll_ms = match env("MEMGATE_POLL_MS") {
         Some(v) => v
@@ -457,6 +542,12 @@ pub fn resolve(
             gpu,
             gpu_slots,
             max_secs: (max_secs > 0.0).then(|| Duration::from_secs_f64(max_secs)),
+            hang_gate,
+            stall: Duration::from_secs_f64(stall),
+            gpu_leak_count: gpu_leak_count as u64,
+            gpu_growth,
+            // A window under a tick of the poll loop could never see growth.
+            gpu_growth_window: Duration::from_secs_f64(growth_secs.max(0.5)),
             jobs_forced: o.jobs.is_some(),
             test_threads_forced: o.test_threads.is_some(),
         },
@@ -593,6 +684,11 @@ pub fn default_file(m: Machine) -> String {
         ("gpu", "false".to_string()),
         ("gpu_slots", d.gpu_slots.to_string()),
         ("max_secs", "0".to_string()),
+        ("hang_gate", d.hang_gate.to_string()),
+        ("stall_secs", d.stall.as_secs().to_string()),
+        ("gpu_leak_count", d.gpu_leak_count.to_string()),
+        ("gpu_growth_gb", gb_value(d.gpu_growth)),
+        ("gpu_growth_secs", d.gpu_growth_window.as_secs().to_string()),
     ]
     .into_iter()
     .collect();
@@ -854,6 +950,64 @@ mod tests {
         let f = file("gpu_slots = 0\n");
         let err = resolve(&Overrides::default(), &no_env, &f, None, MAC24).unwrap_err();
         assert!(err.contains("gpu_slots"), "{err}");
+    }
+
+    #[test]
+    fn hang_gate_settings_default_and_come_from_every_source() {
+        let r = resolve(
+            &Overrides::default(),
+            &no_env,
+            &FileConfig::default(),
+            None,
+            MAC24,
+        )
+        .unwrap();
+        let s = &r.settings;
+        assert_eq!(
+            s.hang_gate,
+            cfg!(target_os = "macos"),
+            "on by default on macOS"
+        );
+        assert_eq!(s.stall, Duration::from_secs(3));
+        assert_eq!(s.gpu_leak_count, 400_000);
+        assert_eq!(s.gpu_growth, 2 * GIB);
+        assert_eq!(s.gpu_growth_window, Duration::from_secs(10));
+
+        let f = file("hang_gate = false\nstall_secs = 0\n[profile.p]\ngpu_growth_gb = 4\ngpu_growth_secs = 20\n");
+        let r = resolve(&Overrides::default(), &no_env, &f, Some("p"), MAC24).unwrap();
+        assert!(!r.settings.hang_gate);
+        assert!(r.settings.stall.is_zero(), "0 turns the stall detector off");
+        assert_eq!(r.settings.gpu_growth, 4 * GIB);
+        assert_eq!(r.settings.gpu_growth_window, Duration::from_secs(20));
+
+        let env = |k: &str| (k == "MEMGATE_HANG_GATE").then(|| "1".to_string());
+        let r = resolve(&Overrides::default(), &env, &f, None, MAC24).unwrap();
+        assert!(r.settings.hang_gate, "the environment beats the file");
+
+        let flags = Overrides {
+            hang_gate: Some(false),
+            stall_secs: Some(1.5),
+            gpu_leak_count: Some(1000),
+            gpu_growth: Some(GIB),
+            gpu_growth_secs: Some(5.0),
+            ..Default::default()
+        };
+        let r = resolve(&flags, &env, &f, None, MAC24).unwrap();
+        assert!(!r.settings.hang_gate, "a flag beats the environment");
+        assert_eq!(r.settings.stall, Duration::from_millis(1500));
+        assert_eq!(r.settings.gpu_leak_count, 1000);
+        assert_eq!(r.settings.gpu_growth, GIB);
+        assert_eq!(r.source("hang_gate"), Some(&Source::Flag));
+
+        let err = resolve(
+            &Overrides::default(),
+            &no_env,
+            &file("gpu_leak_count = 0\n"),
+            None,
+            MAC24,
+        )
+        .unwrap_err();
+        assert!(err.contains("gpu_leak_count"), "{err}");
     }
 
     #[test]

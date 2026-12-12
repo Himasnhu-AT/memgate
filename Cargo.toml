@@ -1,6 +1,6 @@
 [package]
 name = "memgate"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.85"
 description = "Run builds and other heavy commands without exhausting memory: a daemonless, machine-wide gate for many terminals or agents at once"

@@ -14,6 +14,7 @@ mod batch;
 mod cli;
 mod config;
 mod config_cmd;
+mod hang;
 mod job;
 mod ledger;
 mod signals;
@@ -120,6 +121,7 @@ fn run(a: RunArgs) -> i32 {
             Some(Killed::Cap) => "killed at its cap, ",
             Some(Killed::Pressure) => "killed for low memory, ",
             Some(Killed::Timeout) => "killed at its time limit, ",
+            Some(Killed::Hang) => "killed by the hang gate, ",
             None => "",
         };
         note!(

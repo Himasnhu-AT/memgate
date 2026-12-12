@@ -181,7 +181,7 @@ mod tests {
         let _ = child.wait();
         let rss = mine.expect("child listed").rss;
         assert!(
-            rss >= 190_000_000 && rss < 600_000_000,
+            (190_000_000..600_000_000).contains(&rss),
             "reading {rss} is not near the 200 MB the child touched"
         );
     }

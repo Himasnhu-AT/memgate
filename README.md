@@ -214,6 +214,11 @@ queued:
 | `--gpu` | `MEMGATE_GPU=1` | `gpu = true` | off |
 | `--gpu-slots N` | `MEMGATE_GPU_SLOTS` | `gpu_slots` | 1 |
 | `--max-secs SECS` | `MEMGATE_MAX_SECS` | `max_secs` | 0 (no limit) |
+| `--no-hang-gate` | `MEMGATE_HANG_GATE=false` | `hang_gate = false` | on for macOS |
+| `--stall-secs SECS` | `MEMGATE_STALL_SECS` | `stall_secs` | 3 (0 = detector off) |
+| `--gpu-leak-count N` | `MEMGATE_GPU_LEAK_COUNT` | `gpu_leak_count` | 400000 |
+| `--gpu-growth-gb SIZE` | `MEMGATE_GPU_GROWTH_GB` | `gpu_growth_gb` | 2 (0 = guard off) |
+| `--gpu-growth-secs SECS` | `MEMGATE_GPU_GROWTH_SECS` | `gpu_growth_secs` | 10 |
 | `--no-env` | `MEMGATE_ENV=false` | `env = false` | cargo defaults on |
 | `--ramp-secs SECS` | `MEMGATE_RAMP_SECS` | `ramp_secs` | 60 |
 | `--grace-secs SECS` | `MEMGATE_GRACE_SECS` | `grace_secs` | 5 |
@@ -378,6 +383,46 @@ upgraded.
 `--max-secs SECS` kills a job (exit 137, with the reason on stderr) after it
 has run that many wall-clock seconds, not counting time in the queue.
 
+## Hang gate
+
+A guarded job can take the whole machine down without ever using much
+memory. On macOS a runaway Metal job can leak GPU resources until the window
+server and `watchdogd` stall and the kernel panics ("watchdog timeout"), with
+the memory pressure gauge still green. The hang gate watches for that while
+a job runs and kills the job's process tree early (SIGTERM, then SIGKILL
+after at most 2 seconds; exit 137, reason on stderr). It is on by default on
+macOS and acts only on the job's own processes. It has three parts:
+
+1. **Kernel GPU-leak watcher.** One `/usr/bin/log stream` child per memgate
+   process (event driven, no polling) follows the kernel's
+   `PID n may be leaking IOGPUResource (count=c)` reports. If the PID is in
+   the job's process tree (the job, its process group, or any descendant)
+   and `c >= gpu_leak_count` (default 400000, the first report), the job is
+   killed: `killed: GPU resource leak reported by the kernel, count=c`.
+2. **Stall detector.** A thread at the highest quality of service ticks every
+   250 ms. A tick that arrives more than `stall_secs` (default 3) late means
+   the machine is hanging. A `--gpu` job is killed at the first stall; any
+   other job at the second stall within a minute. Ticks more than 1 s late
+   are logged to stderr as near misses. Ctrl-Z and `fg` are not stalls.
+3. **GPU growth guard.** For `--gpu` jobs: if the job tree's memory (physical
+   footprint, which includes GPU allocations) grows by more than
+   `gpu_growth_gb` (default 2) within `gpu_growth_secs` (default 10), the job
+   is killed as runaway. A job that legitimately loads several GB at start
+   needs a higher value; `gpu_growth_gb = 0` turns the guard off.
+
+Tune it with the options in the table above, in a profile, or turn it off
+with `--no-hang-gate` / `MEMGATE_HANG_GATE=false`.
+
+Limits: the gate runs in user space. It cannot save a machine whose kernel
+is already wedged, and a stall detector can only fire once its thread runs
+again; it aims to kill the culprit early, at the first sign (the leak report
+came about 4 seconds into the runs that panicked), not to be a guarantee.
+If memgate itself is killed with SIGKILL its `log stream` child lingers for
+at most 30 minutes (it is started with `--timeout 30m` and restarted by
+memgate when it ends). If `log stream` cannot be started, memgate says so
+once and the other two checks keep working. Nested memgate calls inside a
+job are covered by the outer memgate's gate.
+
 ## Platform notes
 
 - **Available memory.** On macOS, `kern.memorystatus_level` (the kernel's
@@ -403,6 +448,7 @@ has run that many wall-clock seconds, not counting time in the queue.
   killed. The memory checks see everything on the machine, though: a
   browser using 10 GB delays admission and can trigger the floor, which
   then kills guarded jobs, never anything else.
+- **The hang gate is best effort.** See its limits above.
 - **Polling, not a hard limit.** Memory is sampled once a second. A process
   that allocates several GB within a second can overshoot the cap before it
   is stopped. memgate doesn't use cgroups or kernel memory limits.
@@ -423,6 +469,11 @@ has run that many wall-clock seconds, not counting time in the queue.
 ## Testing hooks
 
 These environment variables exist for memgate's own tests and may change:
+
+- `MEMGATE_FAKE_KLOG=FILE`: the hang gate reads kernel-log lines appended to
+  FILE instead of running `log stream`.
+- `MEMGATE_TEST_STALL_MS=N`: the stall monitor sleeps N ms once, as a
+  starved thread would.
 `MEMGATE_TEST_TOTAL_MB` and `MEMGATE_TEST_AVAILABLE_MB` fake the machine's
 memory, `MEMGATE_TEST_AVAILABLE_FILE` names a file whose number (MB) is
 read as available memory on every check, `MEMGATE_POLL_MS` sets the poll

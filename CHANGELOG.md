@@ -4,10 +4,25 @@ All notable changes to this project are documented here. The format is
 based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the
 project follows [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.2.0] - 2026-12-12
 
 ### Added
 
+- Hang gate, on by default on macOS (`--no-hang-gate`, `MEMGATE_HANG_GATE`,
+  `hang_gate`): kills a job's process tree early, exit 137 with the reason,
+  instead of letting a runaway GPU job panic the machine.
+  - Kernel GPU-leak watcher: one `log stream` child per memgate follows
+    "PID n may be leaking IOGPUResource (count=c)"; a PID in the job's tree
+    with `c >= gpu_leak_count` (default 400000) kills the job.
+  - Stall detector: a high-QoS thread ticks every 250 ms; a tick later than
+    `stall_secs` (default 3) kills a `--gpu` job at once and any other job
+    at the second stall within a minute. Near misses over 1 s are logged.
+    Ctrl-Z and `fg` do not count.
+  - GPU growth guard: a `--gpu` job whose memory grows by more than
+    `gpu_growth_gb` (default 2) within `gpu_growth_secs` (default 10) is
+    killed.
+  - Also `--stall-secs`, `--gpu-leak-count`, `--gpu-growth-gb`,
+    `--gpu-growth-secs`; `memgate batch` shows `killed (hang)`.
 - GPU lane: `--gpu`, `MEMGATE_GPU=1` or `gpu = true` mark a job as a GPU
   job; at most `gpu_slots` (default 1, `--gpu-slots`) run machine-wide, and
   each also takes a normal slot. Shown in `memgate status` and `--json`.

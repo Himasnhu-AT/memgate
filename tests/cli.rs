@@ -64,8 +64,39 @@ impl Env {
             .env("MEMGATE_RESERVE_GB", "0")
             .env("MEMGATE_FLOOR_GB", "1M")
             .env("MEMGATE_GRACE_SECS", "2")
+            // On by default on macOS; tests that exercise it turn it on (hang_memgate).
+            .env("MEMGATE_HANG_GATE", "0")
             .stdin(Stdio::null());
         c
+    }
+
+    /// A memgate command with the hang gate on and the kernel log replaced by
+    /// a file (created empty) that the test appends lines to.
+    fn hang_memgate(&self) -> Command {
+        let klog = self.path("klog");
+        if !klog.exists() {
+            fs::write(&klog, "").unwrap();
+        }
+        let mut c = self.memgate();
+        c.env("MEMGATE_HANG_GATE", "1")
+            .env("MEMGATE_FAKE_KLOG", klog);
+        c
+    }
+
+    fn klog_append(&self, line: &str) {
+        let mut f = fs::OpenOptions::new()
+            .append(true)
+            .open(self.path("klog"))
+            .unwrap();
+        writeln!(f, "{line}").unwrap();
+    }
+
+    fn spawn_cmd(&self, mut c: Command, args: &[&str]) -> Child {
+        c.args(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
     }
 
     fn run(&self, args: &[&str]) -> Output {
@@ -1177,4 +1208,208 @@ fn warns_when_callers_disagree_on_slots() {
         stderr(&out)
     );
     assert_eq!(code(&finish(blocker)), 0);
+}
+
+const LEAK: &str = "(IOGPUFamily) IOReturn IOGPUDevice::new_resource(...): PID {PID} may be leaking IOGPUResource (count={COUNT})";
+
+fn leak_line(pid: i32, count: u64) -> String {
+    LEAK.replace("{PID}", &pid.to_string())
+        .replace("{COUNT}", &count.to_string())
+}
+
+const LEAKY_JOB: &str = "echo $$ > job.pid; sleep 300 & echo $! > bg.pid; wait";
+
+#[test]
+fn kernel_gpu_leak_report_in_the_jobs_tree_kills_it_with_exit_137() {
+    let env = Env::new();
+    let t0 = Instant::now();
+    let child = env.spawn_cmd(env.hang_memgate(), &["run", "--", "sh", "-c", LEAKY_JOB]);
+    let leaker = read_pid(&env.path("bg.pid"));
+    env.running(1);
+    // The kernel names a grandchild of the job, not the job's leader.
+    env.klog_append(&leak_line(leaker, 400_000));
+    let out = finish(child);
+    assert_eq!(code(&out), 137, "{}", stderr(&out));
+    let err = stderr(&out);
+    assert!(
+        err.contains("GPU resource leak reported by the kernel, count=400000"),
+        "{err}"
+    );
+    assert!(t0.elapsed() < Duration::from_secs(10));
+    assert_gone(leaker);
+    assert_gone(read_pid(&env.path("job.pid")));
+    env.running(0);
+}
+
+#[test]
+fn kernel_gpu_leak_report_for_another_process_does_not_kill_the_job() {
+    let env = Env::new();
+    let child = env.spawn_cmd(
+        env.hang_memgate(),
+        &["run", "--", "sh", "-c", "echo $$ > job.pid; sleep 2"],
+    );
+    let job = read_pid(&env.path("job.pid"));
+    env.running(1);
+    // Not in the tree: this test process, init, and a pid that does not exist.
+    env.klog_append(&leak_line(std::process::id() as i32, 2_900_000));
+    env.klog_append(&leak_line(1, 2_900_000));
+    env.klog_append(&leak_line(4_000_000, 2_900_000));
+    // In the tree but under the default threshold of 400000.
+    env.klog_append(&leak_line(job, 399_999));
+    let out = finish(child);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert!(!stderr(&out).contains("leak"), "{}", stderr(&out));
+}
+
+#[test]
+fn gpu_leak_threshold_and_the_gate_switch_are_configurable() {
+    let env = Env::new();
+    // A lower threshold makes a small report fatal.
+    let child = env.spawn_cmd(
+        env.hang_memgate(),
+        &[
+            "run",
+            "--gpu-leak-count",
+            "1000",
+            "--",
+            "sh",
+            "-c",
+            LEAKY_JOB,
+        ],
+    );
+    let leaker = read_pid(&env.path("bg.pid"));
+    env.running(1);
+    env.klog_append(&leak_line(leaker, 1000));
+    let out = finish(child);
+    assert_eq!(code(&out), 137, "{}", stderr(&out));
+    assert!(stderr(&out).contains("count=1000"), "{}", stderr(&out));
+    assert_gone(leaker);
+
+    // --no-hang-gate: the same report is ignored.
+    let _ = fs::remove_file(env.path("bg.pid"));
+    let child = env.spawn_cmd(
+        env.hang_memgate(),
+        &[
+            "run",
+            "--no-hang-gate",
+            "--",
+            "sh",
+            "-c",
+            "echo $$ > job.pid; sleep 2",
+        ],
+    );
+    let job = read_pid(&env.path("job.pid"));
+    env.running(1);
+    env.klog_append(&leak_line(job, 2_900_000));
+    let out = finish(child);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+}
+
+#[test]
+fn system_stall_kills_a_gpu_job_at_once_but_a_cpu_job_only_on_the_second_stall() {
+    let env = Env::new();
+    // The monitor thread is held up for 1.8 s, as a starved one would be.
+    let stalled = |env: &Env| {
+        let mut c = env.hang_memgate();
+        c.env("MEMGATE_TEST_STALL_MS", "1800");
+        c
+    };
+    let t0 = Instant::now();
+    let child = env.spawn_cmd(
+        stalled(&env),
+        &["run", "--gpu", "--stall-secs", "1", "--", "sleep", "30"],
+    );
+    let out = finish(child);
+    assert_eq!(code(&out), 137, "{}", stderr(&out));
+    assert!(stderr(&out).contains("system stall"), "{}", stderr(&out));
+    assert!(t0.elapsed() < Duration::from_secs(15));
+
+    // A job that is not a GPU job survives the first stall.
+    let child = env.spawn_cmd(
+        stalled(&env),
+        &["run", "--stall-secs", "1", "--", "sleep", "4"],
+    );
+    let out = finish(child);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("unresponsive for"),
+        "near miss is logged: {}",
+        stderr(&out)
+    );
+
+    // A stall under the limit is no stall at all.
+    let child = env.spawn_cmd(
+        stalled(&env),
+        &["run", "--gpu", "--stall-secs", "5", "--", "sleep", "4"],
+    );
+    assert_eq!(code(&finish(child)), 0);
+}
+
+#[test]
+fn gpu_job_whose_memory_grows_too_fast_is_killed_but_a_cpu_job_is_not() {
+    let env = Env::new();
+    let args = [
+        "run",
+        "--gpu",
+        "--gpu-growth-gb",
+        "20M",
+        "--gpu-growth-secs",
+        "10",
+        "--",
+        &alloc(),
+        "64",
+        "30",
+    ];
+    let out = finish(env.spawn_cmd(env.hang_memgate(), &args));
+    assert_eq!(code(&out), 137, "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("GPU memory runaway"),
+        "{}",
+        stderr(&out)
+    );
+
+    let out = finish(env.spawn_cmd(
+        env.hang_memgate(),
+        &["run", "--gpu-growth-gb", "20M", "--", &alloc(), "64", "1"],
+    ));
+    assert_eq!(
+        code(&out),
+        0,
+        "only --gpu jobs are guarded for growth: {}",
+        stderr(&out)
+    );
+    let out = finish(env.spawn_cmd(
+        env.hang_memgate(),
+        &[
+            "run",
+            "--gpu",
+            "--gpu-growth-gb",
+            "0",
+            "--",
+            &alloc(),
+            "64",
+            "1",
+        ],
+    ));
+    assert_eq!(code(&out), 0, "0 turns the guard off: {}", stderr(&out));
+}
+
+#[test]
+fn stopping_and_continuing_memgate_is_not_a_system_stall() {
+    // Ctrl-Z then fg: memgate is stopped for seconds while the machine is fine.
+    let env = Env::new();
+    let child = env.spawn_cmd(
+        env.hang_memgate(),
+        &["run", "--gpu", "--stall-secs", "1", "--", "sleep", "6"],
+    );
+    env.running(1);
+    std::thread::sleep(Duration::from_millis(800));
+    let pid = child.id() as i32;
+    // SAFETY: signals to the memgate process this test started.
+    unsafe { libc::kill(pid, libc::SIGSTOP) };
+    std::thread::sleep(Duration::from_millis(2500));
+    unsafe { libc::kill(pid, libc::SIGCONT) };
+    let out = finish(child);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert!(!stderr(&out).contains("stall"), "{}", stderr(&out));
 }

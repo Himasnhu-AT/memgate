@@ -131,6 +131,26 @@ pub struct SettingsArgs {
     #[arg(long, value_name = "SECS", value_parser = parse_secs)]
     pub max_secs: Option<f64>,
 
+    /// Turn the hang gate off for this job (kernel GPU-leak watcher, stall detector, GPU growth guard) [default: on for macOS]
+    #[arg(long)]
+    pub no_hang_gate: bool,
+
+    /// Hang gate: a monitor tick this many seconds late means the machine is hanging and the job is killed; 0 = off [default: 3]
+    #[arg(long, value_name = "SECS", value_parser = parse_secs)]
+    pub stall_secs: Option<f64>,
+
+    /// Hang gate: kill the job when the kernel reports a GPU resource leak of at least N in its tree [default: 400000]
+    #[arg(long, value_name = "N", value_parser = parse_count)]
+    pub gpu_leak_count: Option<usize>,
+
+    /// Hang gate: kill a --gpu job whose memory grows by more than SIZE within --gpu-growth-secs; 0 = off [default: 2]
+    #[arg(long, value_name = "SIZE", value_parser = parse_size)]
+    pub gpu_growth_gb: Option<u64>,
+
+    /// Hang gate: the window for --gpu-growth-gb [default: 10]
+    #[arg(long, value_name = "SECS", value_parser = parse_secs)]
+    pub gpu_growth_secs: Option<f64>,
+
     /// Set CARGO_BUILD_JOBS, even if already set [default: 1 per 4G of RAM, at most the CPU count, only if unset]
     #[arg(long, value_name = "N", value_parser = parse_count, conflicts_with = "no_env")]
     pub jobs: Option<usize>,
@@ -173,6 +193,11 @@ impl SettingsArgs {
             gpu: self.gpu.then_some(true),
             gpu_slots: self.gpu_slots,
             max_secs: self.max_secs,
+            hang_gate: self.no_hang_gate.then_some(false),
+            stall_secs: self.stall_secs,
+            gpu_leak_count: self.gpu_leak_count,
+            gpu_growth: self.gpu_growth_gb,
+            gpu_growth_secs: self.gpu_growth_secs,
         }
     }
 }
@@ -236,6 +261,8 @@ pub struct ConfigArgs {
     pub command: ConfigCmd,
 }
 
+// Built once per process from the command line; boxing buys nothing.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Subcommand)]
 pub enum ConfigCmd {
     /// Write a commented config file with this machine's defaults
@@ -384,6 +411,34 @@ mod tests {
         );
         assert!(parse(&["memgate", "run", "--gpu-slots", "0", "--", "x"]).is_err());
         assert!(parse(&["memgate", "run", "--max-secs", "soon", "--", "x"]).is_err());
+    }
+
+    #[test]
+    fn hang_gate_flags() {
+        let r = run(&[
+            "memgate",
+            "run",
+            "--no-hang-gate",
+            "--stall-secs",
+            "2",
+            "--gpu-leak-count",
+            "5000",
+            "--gpu-growth-gb",
+            "1.5G",
+            "--gpu-growth-secs",
+            "4",
+            "--",
+            "x",
+        ]);
+        let o = r.guard.settings.overrides();
+        assert_eq!(o.hang_gate, Some(false));
+        assert_eq!(o.stall_secs, Some(2.0));
+        assert_eq!(o.gpu_leak_count, Some(5000));
+        assert_eq!(o.gpu_growth, Some(3 << 29));
+        assert_eq!(o.gpu_growth_secs, Some(4.0));
+        let o = run(&["memgate", "x"]).guard.settings.overrides();
+        assert_eq!(o.hang_gate, None, "unset leaves the default in charge");
+        assert!(parse(&["memgate", "run", "--gpu-leak-count", "0", "--", "x"]).is_err());
     }
 
     #[test]
