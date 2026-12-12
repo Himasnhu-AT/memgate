@@ -95,7 +95,7 @@ memgate: peak 3.42 GB, exit 0, 2m10s
 and when it kills something:
 
 ```text
-memgate: killing `cargo build --release`: its RSS 12.31 GB is over the cap of 12.00 GB
+memgate: killing `cargo build --release`: its memory 12.31 GB is over the cap of 12.00 GB
 memgate: peak 12.31 GB, killed at its cap, exit 137, 4m02s
 ```
 
@@ -211,6 +211,9 @@ queued:
 | `--retry N` | `MEMGATE_RETRY` | `retry` | 0 |
 | `--jobs N` | `MEMGATE_JOBS` | `jobs` | 1 per 4 GB of RAM, at most the CPU count |
 | `--test-threads N` | `MEMGATE_TEST_THREADS` | `test_threads` | 1 per 6 GB of RAM, at most the CPU count |
+| `--gpu` | `MEMGATE_GPU=1` | `gpu = true` | off |
+| `--gpu-slots N` | `MEMGATE_GPU_SLOTS` | `gpu_slots` | 1 |
+| `--max-secs SECS` | `MEMGATE_MAX_SECS` | `max_secs` | 0 (no limit) |
 | `--no-env` | `MEMGATE_ENV=false` | `env = false` | cargo defaults on |
 | `--ramp-secs SECS` | `MEMGATE_RAMP_SECS` | `ramp_secs` | 60 |
 | `--grace-secs SECS` | `MEMGATE_GRACE_SECS` | `grace_secs` | 5 |
@@ -357,6 +360,24 @@ When stdin is a terminal and memgate runs in the foreground, the job gets
 the terminal like any shell job: keyboard input and Ctrl-C go to it
 directly, and Ctrl-Z suspends memgate together with it.
 
+## GPU jobs and time limits
+
+Metal and other GPU work can saturate the GPU and stall the window server
+even when memory is fine. Mark such jobs with `--gpu` (or `MEMGATE_GPU=1`,
+or `gpu = true` in a profile): at most `gpu_slots` (default 1) GPU jobs run
+machine-wide, and a GPU job also takes a normal slot. Admission is strict
+FIFO, so a GPU job waiting for the lane also holds back jobs queued behind
+it. `memgate status` and `status --json` show GPU jobs (`gpu`,
+`settings.gpu_slots`, `settings.gpu_running`).
+
+Ledger compatibility: the `gpu` field is new. Older memgate versions drop
+it when they rewrite the ledger; the owning memgate writes it again on
+every poll, so the lane is only fully reliable once every caller is
+upgraded.
+
+`--max-secs SECS` kills a job (exit 137, with the reason on stderr) after it
+has run that many wall-clock seconds, not counting time in the queue.
+
 ## Platform notes
 
 - **Available memory.** On macOS, `kern.memorystatus_level` (the kernel's
@@ -365,6 +386,11 @@ directly, and Ctrl-Z suspends memgate together with it.
   from `/proc/meminfo`.
 - **Process trees and RSS.** On macOS, `proc_listallpids` and
   `proc_pidinfo` (libproc). On Linux, `/proc/<pid>/stat`.
+- **Memory per process.** On macOS this is the larger of the resident size
+  and the physical footprint (`proc_pid_rusage`, `ri_phys_footprint`), which
+  also counts compressed pages and GPU (IOAccelerator) allocations that
+  never show in the resident size. On Linux it is the resident size. The
+  figure is called RSS below and in the ledger.
 - **RSS** is summed over the tree. Pages shared between processes are
   counted once per process, so the sum can exceed what the job really
   uses; set the cap with that in mind.

@@ -4,6 +4,22 @@ All notable changes to this project are documented here. The format is
 based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the
 project follows [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- GPU lane: `--gpu`, `MEMGATE_GPU=1` or `gpu = true` mark a job as a GPU
+  job; at most `gpu_slots` (default 1, `--gpu-slots`) run machine-wide, and
+  each also takes a normal slot. Shown in `memgate status` and `--json`.
+  The ledger gains a `gpu` field that older versions ignore.
+- `--max-secs` / `max_secs`: kill a job after a wall-clock limit (exit 137).
+
+### Changed
+
+- macOS: a job's memory is the larger of resident size and physical
+  footprint, so GPU allocations count against `--max-gb` and the ledger.
+  Linux is unchanged. The cap message now says "its memory".
+
 ## [0.1.0] - 2026-10-19
 
 First release.
