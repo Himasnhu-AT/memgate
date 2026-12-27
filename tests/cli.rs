@@ -309,7 +309,7 @@ fn gpu_jobs_take_turns_on_the_gpu_lane() {
     let text = env.run(&["status"]);
     let text = String::from_utf8_lossy(&text.stdout).into_owned();
     assert!(
-        text.contains("gpu lane: 1 of 1") && text.contains("[gpu]"),
+        text.contains("GPU     1 of 1 in use") && text.contains("[gpu]"),
         "{text}"
     );
 
@@ -794,9 +794,10 @@ fn status_json_shape() {
     let text = env.run(&["status"]);
     let text = String::from_utf8_lossy(&text.stdout).into_owned();
     assert!(
-        text.contains("running:") && text.contains("queued:"),
+        text.contains("Running\n") && text.contains("Waiting: the next job runs alone"),
         "{text}"
     );
+    assert!(!text.contains('\x1b'), "no colors in a pipe: {text}");
     assert_eq!(code(&finish(job)), 0);
     assert_eq!(code(&finish(waiter)), 0);
 }

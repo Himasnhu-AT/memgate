@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 use serde_json::json;
 
 use crate::cli::{ConfigCmd, SettingsArgs};
-use crate::config::{self, FileConfig, Overrides};
+use crate::config::{self, FileConfig, Overrides, Source};
+use crate::ui::{self, Screen};
 
 pub fn main(cmd: ConfigCmd) -> i32 {
     match cmd {
@@ -99,15 +100,30 @@ fn show(args: &SettingsArgs, json: bool) -> i32 {
         println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
         return 0;
     }
-    println!(
-        "config file: {shown_path}{}",
-        if exists { "" } else { " (not found)" }
+    let scr = Screen::stdout();
+    let kw = r.sources.iter().map(|(k, ..)| k.len()).max().unwrap_or(0);
+    let vw = r.sources.iter().map(|(_, v, _)| v.len()).max().unwrap_or(0);
+    let mut out = format!(
+        "{} {shown_path}{}\n{} {}\n\n",
+        scr.paint(ui::BOLD, "Config file"),
+        if exists { "" } else { " (not found)" },
+        scr.paint(ui::BOLD, "Profile    "),
+        r.profile.as_deref().unwrap_or("(none)")
     );
-    println!("profile:     {}", r.profile.as_deref().unwrap_or("(none)"));
-    println!();
+    let head = format!("{:<kw$}  {:<vw$}  FROM", "SETTING", "VALUE");
+    out += &scr.paint(ui::DIM, &head);
+    out += "\n";
     for (key, value, source) in &r.sources {
-        println!("{key:<13} {value:<10} {source}");
+        // What someone changed stands out from the defaults.
+        let style = if *source == Source::Default {
+            ui::DIM
+        } else {
+            ui::CYAN
+        };
+        let source = scr.paint(style, &source.to_string());
+        out += &format!("{key:<kw$}  {value:<vw$}  {source}\n");
     }
+    ui::print(&out);
     0
 }
 

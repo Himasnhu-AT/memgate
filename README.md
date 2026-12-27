@@ -168,13 +168,26 @@ memgate: batch: 2 ok, 1 failed, 0 not run (1m31s)
 
 ```text
 $ memgate status
-available 11.20 GB of 24.00 GB (floor 2.40 GB, start 6.00 GB) · 2 of 2 slots in use
-running:
-  [41] pid 81234   rss   3.10 GB  peak   3.52 GB    2m10s  cargo build --release
-  [43] pid 81302   rss   1.02 GB  peak   1.02 GB    12.0s  cargo test
-queued:
-  1. [44] pid 81377   waiting    8.1s  cargo bench  [exclusive]
+Memory  █████████░░░░░░░░░░░  12.8 GB free of 24 GB, 11.2 GB used
+Slots   2 of 2 in use, 1 job waiting
+Limits  jobs start at 6 GB free, newest is killed under 2.4 GB, max 9 GB each
+
+Running
+    PID   TIME   MEMORY     PEAK  FOLDER          COMMAND
+  81234  2m10s  3.10 GB  3.52 GB  code/server     cargo build --release
+  81302  12.0s  1.02 GB  1.02 GB  client (login)  cargo test
+
+Waiting: the next job starts when a slot frees up (2 of 2 in use)
+  #    PID  WAITED  FOLDER       COMMAND
+  1  81377    8.1s  code/server  [exclusive] cargo bench
 ```
+
+The memory line is green when a job can start, yellow when jobs have to
+wait for memory, and red under the floor. `FOLDER` is the end of the job's
+working directory, or `repo (name)` in a `.claude/worktrees/name` checkout.
+Commands are cut to the width of the terminal; `--wide` shows them, and the
+folders, in full. So does output to a pipe or file, which also has no colors
+or bar. `NO_COLOR` turns colors off.
 
 `memgate status --json` prints the same as JSON:
 
@@ -278,20 +291,16 @@ memgate config show --profile release --json
 
 ```text
 $ MEMGATE_SLOTS=1 memgate config show --profile release
-config file: ~/Library/Application Support/memgate/config.toml
-profile:     release
+Config file ~/Library/Application Support/memgate/config.toml
+Profile     release
 
-max_gb        12.00 GB   profile release
-floor_gb      2.40 GB    default
-start_gb      6.00 GB    default
-reserve_gb    6.00 GB    default
-slots         1          env MEMGATE_SLOTS
-ramp_secs     60s        default
-grace_secs    5s         default
-jobs          2          profile release
-test_threads  4          default
-env           true       default
-retry         0          default
+SETTING          VALUE     FROM
+max_gb           12.00 GB  profile release
+floor_gb         2.40 GB   default
+start_gb         6.00 GB   default
+reserve_gb       6.00 GB   default
+slots            1         env MEMGATE_SLOTS
+...
 ```
 
 Since every job compares against its own settings, give all callers the

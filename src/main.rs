@@ -22,6 +22,7 @@ mod status;
 mod sys;
 mod terminal;
 mod tree;
+mod ui;
 mod units;
 
 use clap::{CommandFactory, Parser};

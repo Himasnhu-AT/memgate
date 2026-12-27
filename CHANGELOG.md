@@ -4,6 +4,24 @@ All notable changes to this project are documented here. The format is
 based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the
 project follows [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Changed
+
+- `memgate status` is a table with column titles. It shows a memory bar,
+  each job's folder, and what the next job in the queue is waiting for. On a
+  terminal it uses color (unless `NO_COLOR` is set) and cuts commands to the
+  terminal width; piped output stays plain and complete. The text no longer
+  shows job ids; `--json` is unchanged and still has them.
+- Shorter help: `memgate` and `-h` show the essentials, with `run` options in
+  groups; `--help` has the details and exit codes.
+- `memgate config show` lines up its columns and highlights settings that
+  are not defaults.
+
+### Added
+
+- `memgate status --wide` (`-w`) shows full commands and folders.
+
 ## [0.2.0] - 2026-12-12
 
 ### Added

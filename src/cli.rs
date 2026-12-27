@@ -3,59 +3,90 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
+use clap::builder::styling::{AnsiColor, Styles};
 use clap::{Args, Parser, Subcommand};
 use clap_complete::Shell;
 
 use crate::config::Overrides;
 use crate::units::{parse_count, parse_secs, parse_size};
 
+const STYLES: Styles = Styles::styled()
+    .header(AnsiColor::BrightWhite.on_default().bold())
+    .usage(AnsiColor::BrightWhite.on_default().bold())
+    .literal(AnsiColor::Cyan.on_default())
+    .placeholder(AnsiColor::BrightBlack.on_default())
+    .valid(AnsiColor::Green.on_default())
+    .invalid(AnsiColor::Yellow.on_default())
+    .error(AnsiColor::Red.on_default().bold());
+
 const LONG_ABOUT: &str = "\
-Run commands without letting them exhaust the machine's memory.
+Run heavy commands without running out of memory.
 
-Every memgate on the machine shares one queue: at most --slots guarded jobs run \
-at once, a job starts only when enough memory is free, a job is killed when its \
-process tree passes --max-gb, and when the machine runs low the newest job is \
-killed first. No daemon is needed.
+Put memgate in front of a build, a test run or anything else that needs a lot
+of memory. Every memgate on this machine shares one queue:
 
-Sizes are in GB unless suffixed: 9, 2.5, 512M, 12G.";
+  1. Your command waits until a slot and enough memory are free.
+  2. It runs as usual, with its own output and exit code.
+  3. It is killed if it passes its memory cap. If the whole machine runs low,
+     the newest job is killed first.
+
+There is no daemon to start.";
 
 const AFTER_HELP: &str = "\
 Examples:
-  memgate -- cargo build --release
-  memgate run --max-gb 12 --jobs 2 -- cargo build --release
-  memgate run --profile release -- cargo build --release
-  memgate run --exclusive -- cargo test --workspace
-  memgate batch -j 2 commands.txt
-  memgate status --json
-  memgate config init && memgate config show
+  memgate -- cargo build               Build once a slot and memory are free
+  memgate run --max-gb 12 -- make -j8  Kill the job if it uses more than 12 GB
+  memgate status                       See what is running and waiting
+
+Limits and other options: memgate run -h
+How it works, exit codes: memgate --help";
+
+const AFTER_LONG_HELP: &str = "\
+Examples:
+  memgate -- cargo build                   Build once a slot and memory are free
+  memgate run --max-gb 12 -- make -j8      Kill the job if it uses more than 12 GB
+  memgate run --exclusive -- cargo bench   Run with no other job beside it
+  memgate run --profile release -- make    Use [profile.release] from the config file
+  memgate batch -j 2 commands.txt          Run a list of commands, two at a time
+  memgate status                           See what is running and waiting
+  memgate config init                      Write a config file to edit
 
 Exit codes:
   N      the command's own exit code
-  137    memgate killed the command (over --max-gb, past --max-secs, or the machine fell under --floor-gb)
-  128+N  stopped by signal N (130 for Ctrl-C), while queued or running
-  127    the command was not found; 126: it could not be run
-  2      usage or configuration error
-  1      memgate itself failed (e.g. the state directory is unusable);
-         `batch`: a command failed or was not run";
+  137    memgate killed the command: memory cap, low memory, time limit or hang
+  128+N  stopped by signal N (130 is Ctrl-C), while waiting or running
+  127    the command was not found
+  126    the command could not be run
+  2      wrong usage or a config error
+  1      memgate itself failed; for `batch`, a command failed or was not run";
 
 const RUN_AFTER_HELP: &str = "\
+Sizes are in GB unless they have a unit: 9, 2.5, 512M, 12G.
+
 Examples:
-  memgate run -- cargo test --workspace
   memgate run --max-gb 12 --jobs 2 -- cargo build --release
   memgate run --exclusive --retry 2 -- cargo bench
   memgate run --gpu --max-secs 1800 -- cargo run --release --bin gpu_bench
-  memgate -- make -j8                     (shorthand for `memgate run -- ...`)
 
-Exit code: the command's own, 137 if memgate killed it, 128+N after signal N,
-127/126 if it could not be started, 2 for usage or configuration errors.";
+Defaults for every job go in the config file: memgate config show
+Exit codes: memgate --help";
+
+const MEMORY: &str = "Memory";
+const QUEUE: &str = "Queue";
+const TIME: &str = "Time";
+const CARGO: &str = "Cargo";
+const GPU: &str = "GPU and hang protection";
 
 #[derive(Debug, Parser)]
 #[command(
     name = "memgate",
     version,
-    about = "Run commands without letting them exhaust the machine's memory",
+    about = "Run heavy commands without running out of memory",
     long_about = LONG_ABOUT,
     after_help = AFTER_HELP,
+    after_long_help = AFTER_LONG_HELP,
+    override_usage = "memgate [OPTIONS] -- <CMD>...\n       memgate <COMMAND>",
+    styles = STYLES,
     arg_required_else_help = true
 )]
 pub struct Cli {
@@ -65,10 +96,10 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Cmd {
-    /// Run one command under the gate (`memgate -- CMD` is shorthand)
+    /// Run a command (`memgate -- CMD` is the short form)
     #[command(after_help = RUN_AFTER_HELP)]
     Run(RunArgs),
-    /// Run commands from a file (one per line, through `sh -c`), each under the gate
+    /// Run a list of commands from a file, one per line
     #[command(after_help = "\
 Examples:
   memgate batch -j 2 jobs.txt
@@ -78,9 +109,9 @@ Examples:
 Exit code: 0 if every command succeeded, 1 if any failed or was not run,
 128+N after signal N, 2 for usage or configuration errors.")]
     Batch(BatchArgs),
-    /// Show running and queued jobs, available memory and slots
+    /// Show what is running, what is waiting, and why
     Status(StatusArgs),
-    /// Create, show and check the config file
+    /// Show, create or check the settings
     Config(ConfigArgs),
     /// Print a shell completion script
     #[command(after_help = "\
@@ -92,88 +123,119 @@ Examples:
 }
 
 /// Options that are settings: they can also come from MEMGATE_* variables,
-/// a config profile, or the config file.
+/// a config profile, or the config file. The first paragraph of each is the
+/// `-h` line; keep it short.
 #[derive(Debug, Clone, Default, Args)]
 pub struct SettingsArgs {
-    /// Kill the job when its process tree's RSS passes SIZE [default: 3/8 of RAM]
-    #[arg(long, value_name = "SIZE", value_parser = parse_size)]
-    pub max_gb: Option<u64>,
-
-    /// When available memory drops under SIZE, kill the newest job [default: 1/10 of RAM, at least 1G]
-    #[arg(long, value_name = "SIZE", value_parser = parse_size)]
-    pub floor_gb: Option<u64>,
-
-    /// Start only when SIZE is available after other jobs' reservations [default: 1/4 of RAM]
-    #[arg(long, value_name = "SIZE", value_parser = parse_size)]
-    pub start_gb: Option<u64>,
-
-    /// Memory this job claims while ramping up, so jobs started right after don't count on it [default: --start-gb]
-    #[arg(long, value_name = "SIZE", value_parser = parse_size)]
-    pub reserve_gb: Option<u64>,
-
-    /// Guarded jobs allowed at once, machine-wide [default: 1 per 12G of RAM]
-    #[arg(long, value_name = "N", value_parser = parse_count)]
-    pub slots: Option<usize>,
-
-    /// Re-queue the job up to N times if it is killed for machine memory pressure [default: 0]
-    #[arg(long, value_name = "N")]
-    pub retry: Option<u32>,
-
-    /// This job uses the GPU: it takes one of the machine-wide GPU slots (see --gpu-slots) as well as a normal slot [env: MEMGATE_GPU]
-    #[arg(long)]
-    pub gpu: bool,
-
-    /// GPU jobs allowed at once, machine-wide [default: 1]
-    #[arg(long, value_name = "N", value_parser = parse_count)]
-    pub gpu_slots: Option<usize>,
-
-    /// Kill the job after it has run SECS seconds (wall clock); 0 = no limit [default: none]
-    #[arg(long, value_name = "SECS", value_parser = parse_secs)]
-    pub max_secs: Option<f64>,
-
-    /// Turn the hang gate off for this job (kernel GPU-leak watcher, stall detector, GPU growth guard) [default: on for macOS]
-    #[arg(long)]
-    pub no_hang_gate: bool,
-
-    /// Hang gate: a monitor tick this many seconds late means the machine is hanging and the job is killed; 0 = off [default: 3]
-    #[arg(long, value_name = "SECS", value_parser = parse_secs)]
-    pub stall_secs: Option<f64>,
-
-    /// Hang gate: kill the job when the kernel reports a GPU resource leak of at least N in its tree [default: 400000]
-    #[arg(long, value_name = "N", value_parser = parse_count)]
-    pub gpu_leak_count: Option<usize>,
-
-    /// Hang gate: kill a --gpu job whose memory grows by more than SIZE within --gpu-growth-secs; 0 = off [default: 2]
-    #[arg(long, value_name = "SIZE", value_parser = parse_size)]
-    pub gpu_growth_gb: Option<u64>,
-
-    /// Hang gate: the window for --gpu-growth-gb [default: 10]
-    #[arg(long, value_name = "SECS", value_parser = parse_secs)]
-    pub gpu_growth_secs: Option<f64>,
-
-    /// Set CARGO_BUILD_JOBS, even if already set [default: 1 per 4G of RAM, at most the CPU count, only if unset]
-    #[arg(long, value_name = "N", value_parser = parse_count, conflicts_with = "no_env")]
-    pub jobs: Option<usize>,
-
-    /// Set RUST_TEST_THREADS and NEXTEST_TEST_THREADS, even if already set [default: 1 per 6G of RAM, only if unset]
-    #[arg(long, value_name = "N", value_parser = parse_count, conflicts_with = "no_env")]
-    pub test_threads: Option<usize>,
-
-    /// Don't set CARGO_BUILD_JOBS, RUST_TEST_THREADS, NEXTEST_TEST_THREADS or CARGO_INCREMENTAL
-    #[arg(long)]
-    pub no_env: bool,
-
-    /// Seconds a job's reservation counts after it starts [default: 60]
-    #[arg(long, value_name = "SECS", value_parser = parse_secs)]
-    pub ramp_secs: Option<f64>,
-
-    /// Seconds between SIGTERM and SIGKILL when stopping a job [default: 5]
-    #[arg(long, value_name = "SECS", value_parser = parse_secs)]
-    pub grace_secs: Option<f64>,
-
-    /// Use the config file's [profile.NAME] settings [env: MEMGATE_PROFILE]
+    /// Use the settings in [profile.NAME] of the config file
+    ///
+    /// [env: MEMGATE_PROFILE]
     #[arg(long, value_name = "NAME")]
     pub profile: Option<String>,
+
+    /// Kill the job if it uses more than SIZE [default: 3/8 of RAM]
+    ///
+    /// Counts the command and every process it started.
+    #[arg(long, value_name = "SIZE", value_parser = parse_size, help_heading = MEMORY)]
+    pub max_gb: Option<u64>,
+
+    /// Wait until SIZE is free before starting [default: 1/4 of RAM]
+    ///
+    /// Memory reserved by jobs that just started does not count as free.
+    #[arg(long, value_name = "SIZE", value_parser = parse_size, help_heading = MEMORY)]
+    pub start_gb: Option<u64>,
+
+    /// Kill the newest job under SIZE free [default: 1/10 of RAM]
+    ///
+    /// The default is never less than 1G.
+    #[arg(long, value_name = "SIZE", value_parser = parse_size, help_heading = MEMORY)]
+    pub floor_gb: Option<u64>,
+
+    /// Memory to reserve while the job warms up [default: --start-gb]
+    ///
+    /// Keeps jobs that start right after this one from counting on memory it is about to use.
+    #[arg(long, value_name = "SIZE", value_parser = parse_size, help_heading = MEMORY)]
+    pub reserve_gb: Option<u64>,
+
+    /// How long that reservation lasts [default: 60]
+    #[arg(long, value_name = "SECS", value_parser = parse_secs, help_heading = MEMORY)]
+    pub ramp_secs: Option<f64>,
+
+    /// Jobs allowed at once on this machine [default: 1 per 12G of RAM]
+    ///
+    /// Set it in the config file so that every caller agrees.
+    #[arg(long, value_name = "N", value_parser = parse_count, help_heading = QUEUE)]
+    pub slots: Option<usize>,
+
+    /// Queue again, up to N times, after a low-memory kill [default: 0]
+    #[arg(long, value_name = "N", help_heading = QUEUE)]
+    pub retry: Option<u32>,
+
+    /// Kill the job after SECS seconds; 0 = no limit [default: 0]
+    #[arg(long, value_name = "SECS", value_parser = parse_secs, help_heading = TIME)]
+    pub max_secs: Option<f64>,
+
+    /// Time to exit after SIGTERM before SIGKILL [default: 5]
+    #[arg(long, value_name = "SECS", value_parser = parse_secs, help_heading = TIME)]
+    pub grace_secs: Option<f64>,
+
+    /// Set CARGO_BUILD_JOBS [default: 1 per 4G of RAM]
+    ///
+    /// The flag replaces a value you exported; the default only fills in a missing one and is
+    /// at most the CPU count.
+    #[arg(long, value_name = "N", value_parser = parse_count, conflicts_with = "no_env", help_heading = CARGO)]
+    pub jobs: Option<usize>,
+
+    /// Set RUST_TEST_THREADS, NEXTEST_TEST_THREADS [default: 1 per 6G of RAM]
+    ///
+    /// The flag replaces values you exported; the default only fills in missing ones.
+    #[arg(long, value_name = "N", value_parser = parse_count, conflicts_with = "no_env", help_heading = CARGO)]
+    pub test_threads: Option<usize>,
+
+    /// Leave cargo's environment variables alone
+    ///
+    /// Doesn't set CARGO_BUILD_JOBS, RUST_TEST_THREADS, NEXTEST_TEST_THREADS or CARGO_INCREMENTAL.
+    #[arg(long, help_heading = CARGO)]
+    pub no_env: bool,
+
+    /// This job uses the GPU: it also takes a GPU slot
+    ///
+    /// [env: MEMGATE_GPU]
+    #[arg(long, help_heading = GPU)]
+    pub gpu: bool,
+
+    /// GPU jobs allowed at once on this machine [default: 1]
+    #[arg(long, value_name = "N", value_parser = parse_count, help_heading = GPU)]
+    pub gpu_slots: Option<usize>,
+
+    /// Turn hang protection off for this job
+    ///
+    /// Hang protection kills a job that is about to freeze the machine. It watches for kernel
+    /// GPU-leak reports, system stalls and runaway GPU memory. On by default on macOS.
+    #[arg(long, help_heading = GPU)]
+    pub no_hang_gate: bool,
+
+    /// Kill the job if the system stalls this long; 0 = off [default: 3]
+    ///
+    /// A stall is a monitor tick that arrives this many seconds late.
+    #[arg(long, value_name = "SECS", value_parser = parse_secs, help_heading = GPU)]
+    pub stall_secs: Option<f64>,
+
+    /// Kill the job if it leaks N GPU resources [default: 400000]
+    ///
+    /// As reported by the kernel for any process of the job.
+    #[arg(long, value_name = "N", value_parser = parse_count, help_heading = GPU)]
+    pub gpu_leak_count: Option<usize>,
+
+    /// Kill a --gpu job that grows by SIZE too fast; 0 = off [default: 2]
+    ///
+    /// Too fast means within --gpu-growth-secs.
+    #[arg(long, value_name = "SIZE", value_parser = parse_size, help_heading = GPU)]
+    pub gpu_growth_gb: Option<u64>,
+
+    /// The time window for --gpu-growth-gb [default: 10]
+    #[arg(long, value_name = "SECS", value_parser = parse_secs, help_heading = GPU)]
+    pub gpu_growth_secs: Option<f64>,
 }
 
 impl SettingsArgs {
@@ -207,8 +269,8 @@ pub struct GuardArgs {
     #[command(flatten)]
     pub settings: SettingsArgs,
 
-    /// Run alone: wait for running jobs to finish and hold off others until done
-    #[arg(long)]
+    /// Run alone: wait for running jobs, and hold back new ones
+    #[arg(long, help_heading = QUEUE)]
     pub exclusive: bool,
 
     /// Print only errors and kill reasons
@@ -221,7 +283,7 @@ pub struct RunArgs {
     #[command(flatten)]
     pub guard: GuardArgs,
 
-    /// The command and its arguments. memgate's own options go before it.
+    /// The command to run; memgate's own options go before it
     #[arg(value_name = "CMD", required = true, trailing_var_arg = true)]
     pub cmd: Vec<OsString>,
 }
@@ -231,7 +293,9 @@ pub struct BatchArgs {
     #[command(flatten)]
     pub guard: GuardArgs,
 
-    /// Run up to N commands at once (each still needs a free slot) [default: --slots]
+    /// Run up to N commands at once [default: --slots]
+    ///
+    /// Each command still needs a free slot.
     #[arg(short = 'j', long = "parallel", value_name = "N", value_parser = parse_count)]
     pub parallel: Option<usize>,
 
@@ -239,11 +303,13 @@ pub struct BatchArgs {
     #[arg(long, conflicts_with = "parallel")]
     pub seq: bool,
 
-    /// Run every command even after one fails (default: start no new ones)
+    /// Keep starting commands after one fails
     #[arg(short = 'k', long)]
     pub keep_going: bool,
 
-    /// File with one command per line; `-` or nothing reads stdin. Blank lines and `#` comments are skipped.
+    /// File with one command per line; `-` or nothing reads stdin
+    ///
+    /// Each line runs through `sh -c`. Blank lines and `#` comments are skipped.
     #[arg(value_name = "FILE")]
     pub file: Option<PathBuf>,
 }
@@ -253,6 +319,10 @@ pub struct StatusArgs {
     /// Print JSON instead of text
     #[arg(long)]
     pub json: bool,
+
+    /// Show full commands and folders, even if lines wrap
+    #[arg(short, long, conflicts_with = "json")]
+    pub wide: bool,
 }
 
 #[derive(Debug, Args)]
@@ -346,6 +416,21 @@ mod tests {
     #[test]
     fn cli_definition_is_consistent() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn short_help_fits_a_terminal() {
+        let mut cli = Cli::command();
+        cli.build();
+        for name in ["run", "batch", "status", "config"] {
+            let help = cli.find_subcommand_mut(name).unwrap().render_help();
+            for line in help.to_string().lines() {
+                assert!(line.chars().count() <= 100, "{name}: {line}");
+            }
+        }
+        for line in cli.render_help().to_string().lines() {
+            assert!(line.chars().count() <= 80, "{line}");
+        }
     }
 
     #[test]
@@ -495,9 +580,10 @@ mod tests {
             other => panic!("{other:?}"),
         }
         match parse(&["memgate", "status", "--json"]).unwrap().command {
-            Cmd::Status(s) => assert!(s.json),
+            Cmd::Status(s) => assert!(s.json && !s.wide),
             other => panic!("{other:?}"),
         }
+        assert!(parse(&["memgate", "status", "-w"]).is_ok());
         match parse(&["memgate", "config", "init", "--force"])
             .unwrap()
             .command
