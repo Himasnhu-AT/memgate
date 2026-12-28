@@ -8,6 +8,7 @@ use clap::{Args, Parser, Subcommand};
 use clap_complete::Shell;
 
 use crate::config::Overrides;
+use crate::ledger::Class;
 use crate::units::{parse_count, parse_secs, parse_size};
 
 const STYLES: Styles = Styles::styled()
@@ -28,23 +29,31 @@ of memory. Every memgate on this machine shares one queue:
   1. Your command waits until a slot and enough memory are free.
   2. It runs as usual, with its own output and exit code.
   3. It is killed if it passes its memory cap. If the whole machine runs low,
-     the newest job is killed first.
+     the newest light job is killed first.
+
+Jobs are light (builds, tests: 4 GB) unless you pass --heavy (training, huge
+links). Light jobs run several at once and don't wait for heavy ones.
+
+AI agents and scripts: read `memgate guide` first.
 
 There is no daemon to start.";
 
 const AFTER_HELP: &str = "\
 Examples:
-  memgate -- cargo build               Build once a slot and memory are free
-  memgate run --max-gb 12 -- make -j8  Kill the job if it uses more than 12 GB
+  memgate -- cargo build               Any command: pnpm build, npm test, make
+  memgate run --heavy -- ./train.sh    A job that needs more than 4 GB
   memgate status                       Watch running and waiting jobs
 
+AI agents and scripts:    memgate guide
 Limits and other options: memgate run -h
 How it works, exit codes: memgate --help";
 
 const AFTER_LONG_HELP: &str = "\
 Examples:
   memgate -- cargo build                   Build once a slot and memory are free
-  memgate run --max-gb 12 -- make -j8      Kill the job if it uses more than 12 GB
+  memgate -- pnpm build                    The same for pnpm, npm, make, go, pytest ...
+  memgate run --heavy -- ./train.sh        A job that needs more than 4 GB
+  memgate run --max-gb 16 -- ./train.sh    The same, killed at 16 GB
   memgate run --exclusive -- cargo bench   Run with no other job beside it
   memgate run --profile release -- make    Use [profile.release] from the config file
   memgate batch -j 2 commands.txt          Run a list of commands, two at a time
@@ -65,7 +74,8 @@ const RUN_AFTER_HELP: &str = "\
 Sizes are in GB unless they have a unit: 9, 2.5, 512M, 12G.
 
 Examples:
-  memgate run --max-gb 12 --jobs 2 -- cargo build --release
+  memgate run --heavy --jobs 2 -- cargo build --release
+  memgate run --heavy --max-gb 16 -- python train.py
   memgate run --exclusive --retry 2 -- cargo bench
   memgate run --gpu --max-secs 1800 -- cargo run --release --bin gpu_bench
 
@@ -75,7 +85,7 @@ Exit codes: memgate --help";
 const MEMORY: &str = "Memory";
 const QUEUE: &str = "Queue";
 const TIME: &str = "Time";
-const CARGO: &str = "Cargo";
+const CARGO: &str = "Build tools";
 const GPU: &str = "GPU and hang protection";
 
 #[derive(Debug, Parser)]
@@ -121,6 +131,8 @@ terminal or a pipe is not kept, so it can't be shown.")]
     Status(StatusArgs),
     /// Show, create or check the settings
     Config(ConfigArgs),
+    /// Print the rules and limits, for AI agents and scripts
+    Guide,
     /// Print a shell completion script
     #[command(after_help = "\
 Examples:
@@ -141,13 +153,28 @@ pub struct SettingsArgs {
     #[arg(long, value_name = "NAME")]
     pub profile: Option<String>,
 
-    /// Kill the job if it uses more than SIZE [default: 3/8 of RAM]
+    /// Heavy job: large memory cap, few at a time [default cap: 1/2 of RAM]
     ///
-    /// Counts the command and every process it started.
+    /// For training runs, huge links and anything else over the light limit. Heavy jobs have
+    /// their own queue; --heavy-slots of them run at once. --gpu, or a --max-gb over the light
+    /// limit, makes a job heavy too. [env: MEMGATE_CLASS=heavy]
+    #[arg(long, conflicts_with = "light", help_heading = QUEUE)]
+    pub heavy: bool,
+
+    /// Light job: small memory cap, several at a time [this is the default]
+    ///
+    /// Only needed to keep a job light that has --gpu or a large --max-gb.
+    #[arg(long, help_heading = QUEUE)]
+    pub light: bool,
+
+    /// Kill the job if it uses more than SIZE [default: 4, heavy: 1/2 of RAM]
+    ///
+    /// Counts the command and every process it started. More than the light limit
+    /// (light_max_gb in the config file) makes the job heavy.
     #[arg(long, value_name = "SIZE", value_parser = parse_size, help_heading = MEMORY)]
     pub max_gb: Option<u64>,
 
-    /// Wait until SIZE is free before starting [default: 1/4 of RAM]
+    /// Wait until SIZE is free [default: floor + 2, heavy: 1/4 of RAM]
     ///
     /// Memory reserved by jobs that just started does not count as free.
     #[arg(long, value_name = "SIZE", value_parser = parse_size, help_heading = MEMORY)]
@@ -155,11 +182,11 @@ pub struct SettingsArgs {
 
     /// Kill the newest job under SIZE free [default: 1/10 of RAM]
     ///
-    /// The default is never less than 1G.
+    /// Light jobs go first. The default is never less than 1G.
     #[arg(long, value_name = "SIZE", value_parser = parse_size, help_heading = MEMORY)]
     pub floor_gb: Option<u64>,
 
-    /// Memory to reserve while the job warms up [default: --start-gb]
+    /// Memory to reserve while it warms up [default: 2, heavy: --start-gb]
     ///
     /// Keeps jobs that start right after this one from counting on memory it is about to use.
     #[arg(long, value_name = "SIZE", value_parser = parse_size, help_heading = MEMORY)]
@@ -169,11 +196,15 @@ pub struct SettingsArgs {
     #[arg(long, value_name = "SECS", value_parser = parse_secs, help_heading = MEMORY)]
     pub ramp_secs: Option<f64>,
 
-    /// Jobs allowed at once on this machine [default: 1 per 12G of RAM]
+    /// Jobs allowed at once on this machine [default: 1 per 6G of RAM]
     ///
     /// Set it in the config file so that every caller agrees.
     #[arg(long, value_name = "N", value_parser = parse_count, help_heading = QUEUE)]
     pub slots: Option<usize>,
+
+    /// Of those, heavy jobs allowed at once [default: 1]
+    #[arg(long, value_name = "N", value_parser = parse_count, help_heading = QUEUE)]
+    pub heavy_slots: Option<usize>,
 
     /// Queue again, up to N times, after a low-memory kill [default: 0]
     #[arg(long, value_name = "N", help_heading = QUEUE)]
@@ -187,22 +218,23 @@ pub struct SettingsArgs {
     #[arg(long, value_name = "SECS", value_parser = parse_secs, help_heading = TIME)]
     pub grace_secs: Option<f64>,
 
-    /// Set CARGO_BUILD_JOBS [default: 1 per 4G of RAM]
+    /// Compiler processes of the job [default: 1 per 6G of RAM, heavy: 4G]
     ///
-    /// The flag replaces a value you exported; the default only fills in a missing one and is
+    /// Sets CARGO_BUILD_JOBS, CMAKE_BUILD_PARALLEL_LEVEL and GOMAXPROCS. The flag replaces a value you exported; the default only fills in a missing one and is
     /// at most the CPU count.
     #[arg(long, value_name = "N", value_parser = parse_count, conflicts_with = "no_env", help_heading = CARGO)]
     pub jobs: Option<usize>,
 
-    /// Set RUST_TEST_THREADS, NEXTEST_TEST_THREADS [default: 1 per 6G of RAM]
+    /// Test threads of the job [default: 1 per 6G of RAM]
     ///
-    /// The flag replaces values you exported; the default only fills in missing ones.
+    /// Sets RUST_TEST_THREADS, NEXTEST_TEST_THREADS, VITEST_MAX_WORKERS and
+    /// PYTEST_XDIST_AUTO_NUM_WORKERS. The flag replaces values you exported; the default only fills in missing ones.
     #[arg(long, value_name = "N", value_parser = parse_count, conflicts_with = "no_env", help_heading = CARGO)]
     pub test_threads: Option<usize>,
 
-    /// Leave cargo's environment variables alone
+    /// Leave the tools' environment variables alone
     ///
-    /// Doesn't set CARGO_BUILD_JOBS, RUST_TEST_THREADS, NEXTEST_TEST_THREADS or CARGO_INCREMENTAL.
+    /// Sets none of the variables of --jobs and --test-threads, nor CARGO_INCREMENTAL.
     #[arg(long, help_heading = CARGO)]
     pub no_env: bool,
 
@@ -268,6 +300,12 @@ impl SettingsArgs {
             gpu_leak_count: self.gpu_leak_count,
             gpu_growth: self.gpu_growth_gb,
             gpu_growth_secs: self.gpu_growth_secs,
+            class: match (self.heavy, self.light) {
+                (true, _) => Some(Class::Heavy),
+                (_, true) => Some(Class::Light),
+                _ => None,
+            },
+            heavy_slots: self.heavy_slots,
         }
     }
 }
@@ -399,6 +437,7 @@ pub fn normalize(mut args: Vec<OsString>) -> Vec<OsString> {
         "status",
         "config",
         "completions",
+        "guide",
         "help",
         "-h",
         "--help",
@@ -545,6 +584,15 @@ mod tests {
     }
 
     #[test]
+    fn class_flags() {
+        let class = |args: &[&str]| run(args).guard.settings.overrides().class;
+        assert_eq!(class(&["memgate", "x"]), None);
+        assert_eq!(class(&["memgate", "--heavy", "x"]), Some(Class::Heavy));
+        assert_eq!(class(&["memgate", "--light", "x"]), Some(Class::Light));
+        assert!(parse(&["memgate", "run", "--light", "--heavy", "--", "x"]).is_err());
+    }
+
+    #[test]
     fn command_flags_belong_to_the_command() {
         let r = run(&[
             "memgate", "run", "-q", "cargo", "test", "--max-gb", "1", "-q",
@@ -602,6 +650,10 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert!(parse(&["memgate", "status", "-w"]).is_ok());
+        assert!(matches!(
+            parse(&["memgate", "guide"]).unwrap().command,
+            Cmd::Guide
+        ));
         for args in [&["-i", "0.5"], &["-n", "0.5"]] {
             match parse(&["memgate", "status", args[0], args[1]])
                 .unwrap()

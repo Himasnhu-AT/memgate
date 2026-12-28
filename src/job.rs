@@ -1,21 +1,24 @@
 //! One guarded job: queue for admission, run the command in its own process
 //! group, watch its memory, and stop the whole tree when needed.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::config::Settings;
-use crate::ledger::{self, AdmitParams, Decision, Entry, State, Store};
+use crate::ledger::{self, AdmitParams, Class, Decision, Entry, State, Store};
 use crate::sys::{self, Proc};
 use crate::units::{fmt_dur, fmt_size};
 use crate::{signals, terminal, tree};
 
 /// How often the child and signals are checked between memory polls.
 const TICK: Duration = Duration::from_millis(20);
+/// How often a job that is still waiting says so.
+const STILL_WAITING: Duration = Duration::from_secs(300);
 
 pub struct JobSpec {
     pub argv: Vec<OsString>,
@@ -46,6 +49,13 @@ impl JobSpec {
 
     fn warn(&self, msg: &str) {
         note!("{}: {msg}", self.prefix);
+    }
+
+    fn hint_not_found(&self) {
+        self.say("memgate's own commands are run, batch, status, config and guide");
+        self.say(
+            "shell syntax (cd, &&, |, VAR=x) needs a shell: memgate -- sh -c 'cd app && make'",
+        );
     }
 }
 
@@ -102,6 +112,68 @@ pub fn label(argv: &[OsString]) -> String {
     s
 }
 
+/// Whether `name` is a bare command name that no PATH folder has. Waiting in
+/// the queue only to find that out would help nobody.
+fn not_in_path(name: &OsStr) -> bool {
+    let Some(path) = std::env::var_os("PATH") else {
+        return false;
+    };
+    !name.as_bytes().contains(&b'/') && !std::env::split_paths(&path).any(|d| d.join(name).exists())
+}
+
+/// What to do after memgate killed the job, for whoever (or whatever) reads
+/// its output.
+fn advice(kind: Killed, spec: &JobSpec) -> Vec<String> {
+    let s = &spec.settings;
+    let mut command = label(&spec.argv);
+    if command.ends_with('…') {
+        command = "COMMAND".into();
+    }
+    let light = s.class == Class::Light;
+    let mut out = vec![format!(
+        "exit 137 means memgate stopped this {} job; the command itself did not fail",
+        s.class
+    )];
+    match kind {
+        Killed::Cap if light => {
+            out.push(format!(
+                "light jobs get {}. If it needs more, run it as a heavy job (up to {}, {} at a time):",
+                fmt_size(s.max),
+                fmt_size(s.heavy.max),
+                s.heavy_slots
+            ));
+            out.push(format!("  memgate run --heavy -- {command}"));
+            out.push(
+                "or make it smaller: fewer workers (--jobs 2, --test-threads 2), or one package at a time"
+                    .into(),
+            );
+        }
+        Killed::Cap => {
+            out.push(format!(
+                "raise the cap if the machine has room (--max-gb N, now {}), or make the job smaller",
+                fmt_size(s.max)
+            ));
+        }
+        Killed::Pressure => {
+            out.push(
+                "all jobs and apps together used too much memory. Run it again as it is;".into(),
+            );
+            out.push("it waits until there is room. --retry 2 does that by itself.".into());
+        }
+        Killed::Timeout => {
+            out.push("if it was still making progress, raise --max-secs (0 = no limit)".into());
+        }
+        Killed::Hang => {
+            out.push(
+                "it was about to freeze the machine. Don't just run it again: make it use".into(),
+            );
+            out.push("less GPU memory first, or ask the user".into());
+        }
+    }
+    out.push("all rules and limits: memgate guide".into());
+    out
+}
+
 /// Runs the job to completion, including re-queues after pressure kills.
 pub fn run(store: &Store, spec: &JobSpec) -> Outcome {
     let t0 = Instant::now();
@@ -113,6 +185,12 @@ pub fn run(store: &Store, spec: &JobSpec) -> Outcome {
         interrupted: false,
         started: false,
     };
+    if not_in_path(&spec.argv[0]) {
+        spec.warn(&format!("cannot run `{}`: command not found", spec.label));
+        spec.hint_not_found();
+        out.code = 127;
+        return out;
+    }
     let gate = if spec.gated {
         match Gate::register(store, spec) {
             Ok(g) => Some(g),
@@ -157,6 +235,11 @@ pub fn run(store: &Store, spec: &JobSpec) -> Outcome {
         }
         break;
     }
+    if let (Some(kind), false) = (out.killed, out.interrupted) {
+        for line in advice(kind, spec) {
+            spec.say(&line);
+        }
+    }
     out.elapsed = t0.elapsed();
     out
 }
@@ -190,6 +273,7 @@ impl<'a> Gate<'a> {
             kill_request: None,
             slots: spec.settings.slots,
             gpu: spec.settings.gpu,
+            class: Some(spec.settings.class),
         };
         let (id, others) = store.with(|l| {
             let id = l.next_id.max(1);
@@ -229,12 +313,14 @@ impl<'a> Gate<'a> {
         let s = &spec.settings;
         let params = AdmitParams {
             slots: s.slots,
+            heavy_slots: s.heavy_slots,
             need: s.start.max(s.floor),
             ramp_ms: s.ramp.as_millis() as u64,
             gpu_slots: s.gpu_slots,
         };
         let since = Instant::now();
         let mut shown: Option<std::mem::Discriminant<ledger::WaitReason>> = None;
+        let mut next_note = since + STILL_WAITING;
         loop {
             if let Some(sig) = signals::received() {
                 return Err(sig);
@@ -242,8 +328,10 @@ impl<'a> Gate<'a> {
             let available = sys::available_memory();
             let now = now_ms();
             let decision = self.store.with(|l| {
-                // An older memgate may have rewritten the entry without its gpu flag.
-                self.entry(l).gpu = self.template.gpu;
+                // An older memgate may have rewritten the entry without these.
+                let e = self.entry(l);
+                e.gpu = self.template.gpu;
+                e.class = self.template.class;
                 let d = ledger::admit(l, self.id, available, &params, now);
                 if d == Decision::Admit {
                     let e = self.entry(l);
@@ -267,13 +355,34 @@ impl<'a> Gate<'a> {
                     let kind = std::mem::discriminant(&reason);
                     if shown != Some(kind) {
                         spec.say(&format!("waiting: {reason}"));
+                        if shown.is_none() {
+                            self.explain_wait(spec);
+                        }
                         shown = Some(kind);
+                    } else if Instant::now() >= next_note {
+                        let waited = fmt_dur(since.elapsed());
+                        spec.say(&format!("still waiting after {waited}: {reason}"));
+                        next_note = Instant::now() + STILL_WAITING;
                     }
                 }
                 Err(e) => spec.warn(&format!("ledger error: {e}; retrying")),
             }
             nap(s.poll);
         }
+    }
+
+    /// Said once, for a reader who has not met memgate before.
+    fn explain_wait(&self, spec: &JobSpec) {
+        let s = &spec.settings;
+        if s.class == Class::Heavy {
+            spec.say(&format!(
+                "this is a heavy job because {}; at most {} run at a time",
+                s.class_why,
+                s.heavy_slots.max(s.gpu_slots)
+            ));
+        }
+        spec.say("this is normal and it will start by itself: don't cancel it, rerun it or go around memgate");
+        spec.say("see the queue: memgate status --once; rules and limits: memgate guide");
     }
 
     fn set_child(&self, pid: i32, start: u64) {
@@ -289,17 +398,19 @@ impl<'a> Gate<'a> {
     fn tick(&self, rss: u64, peak: u64, available: u64, s: &Settings) -> Option<String> {
         let now = now_ms();
         let settle = s.settle.as_millis() as u64;
+        let ramp = s.ramp.as_millis() as u64;
         self.store
             .with(|l| {
                 let e = self.entry(l);
                 e.rss = rss;
                 e.peak = peak;
                 e.gpu = self.template.gpu;
+                e.class = self.template.class;
                 let mut mine = e.kill_request.take();
                 if mine.is_none() && available < s.floor {
-                    if let Some(victim) = ledger::pressure_victim(l, now, settle) {
+                    if let Some(victim) = ledger::pressure_victim(l, now, settle, ramp) {
                         let why = format!(
-                            "available memory {} is under the floor of {}; stopping the newest job first",
+                            "available memory {} is under the floor of {}; stopping the newest light job first",
                             fmt_size(available),
                             fmt_size(s.floor)
                         );
@@ -435,6 +546,9 @@ fn supervise(gate: Option<&Gate>, spec: &JobSpec) -> RunResult {
         Ok(c) => c,
         Err(e) => {
             spec.warn(&format!("cannot run `{}`: {e}", spec.label));
+            if e.kind() == io::ErrorKind::NotFound {
+                spec.hint_not_found();
+            }
             res.code = if e.kind() == io::ErrorKind::NotFound {
                 127
             } else {
@@ -611,6 +725,14 @@ mod tests {
         assert_eq!(label(&argv), r#"cargo build --release 'a b' 'it'\''s' ''"#);
         let long: Vec<OsString> = vec![OsString::from("x".repeat(500))];
         assert_eq!(label(&long).chars().count(), 300);
+    }
+
+    #[test]
+    fn missing_commands_are_found_out_early() {
+        assert!(!not_in_path(OsStr::new("sh")));
+        assert!(not_in_path(OsStr::new("definitely-not-a-command-xyz")));
+        // A path may name something an earlier job in the queue builds.
+        assert!(!not_in_path(OsStr::new("target/not-built-yet")));
     }
 
     #[test]

@@ -60,6 +60,15 @@ pub fn fmt_size(bytes: u64) -> String {
     }
 }
 
+/// `6 GB`, `2.5 GB`, `512 MB`: for limits, where two decimals are noise.
+pub fn short_size(bytes: u64) -> String {
+    if bytes < GIB {
+        return fmt_size(bytes);
+    }
+    let n = format!("{:.1}", bytes as f64 / GIB as f64);
+    format!("{} GB", n.strip_suffix(".0").unwrap_or(&n))
+}
+
 /// `850ms`, `12.3s`, `2m10s`, `1h02m`.
 pub fn fmt_dur(d: Duration) -> String {
     let ms = d.as_millis() as u64;

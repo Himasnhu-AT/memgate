@@ -6,15 +6,15 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use crate::cli::StatusArgs;
-use crate::config::{self, Overrides, Settings};
+use crate::config::{self, Limits, Overrides, Settings};
 use crate::job::now_ms;
-use crate::ledger::{self, AdmitParams, Decision, Entry, Ledger, State, Store, WaitReason};
+use crate::ledger::{self, AdmitParams, Class, Decision, Entry, Ledger, State, Store, WaitReason};
 use crate::live;
 use crate::sys::{self, Proc};
 use crate::terminal;
 use crate::tree;
 use crate::ui::{self, Screen};
-use crate::units::{fmt_dur, fmt_size, GIB};
+use crate::units::{fmt_dur, fmt_size, short_size};
 
 /// A job's RSS now, measured from its process tree when it has one.
 pub fn live_rss(e: &Entry, procs: &[Proc]) -> u64 {
@@ -32,6 +32,7 @@ pub fn report(
     procs: &[Proc],
     dir: &str,
 ) -> Value {
+    let (now, ramp) = (now_ms(), s.ramp.as_millis() as u64);
     let running: Vec<Value> = l
         .running()
         .iter()
@@ -51,6 +52,7 @@ pub fn report(
                 "reserve_bytes": e.reserve,
                 "slots": e.slots,
                 "gpu": e.gpu,
+                "class": e.class_at(now, ramp),
             })
         })
         .collect();
@@ -69,6 +71,7 @@ pub fn report(
                 "queued_ms": e.queued_ms,
                 "reserve_bytes": e.reserve,
                 "gpu": e.gpu,
+                "class": e.class_at(now, ramp),
             })
         })
         .collect();
@@ -81,10 +84,15 @@ pub fn report(
             "slots": s.slots,
             "gpu_slots": s.gpu_slots,
             "gpu_running": l.running().iter().filter(|e| e.gpu).count(),
-            "max_bytes": s.max,
+            "heavy_slots": s.heavy_slots,
             "floor_bytes": s.floor,
-            "start_bytes": s.start,
-            "reserve_bytes": s.reserve,
+            // Of heavy jobs; there was one kind before.
+            "max_bytes": s.heavy.max,
+            "start_bytes": s.heavy.start,
+            "reserve_bytes": s.heavy.reserve,
+            "light_max_bytes": s.light.max,
+            "light_start_bytes": s.light.start,
+            "light_reserve_bytes": s.light.reserve,
         },
         "running": running,
         "queued": queued,
@@ -96,6 +104,8 @@ pub struct View {
     pub screen: Screen,
     pub home: Option<String>,
     pub now_ms: u64,
+    /// `Settings::ramp`, for telling the class of older versions' jobs.
+    pub ramp_ms: u64,
     /// The job marked with `>` (live view).
     pub selected: Option<u64>,
 }
@@ -126,15 +136,6 @@ impl View {
     pub fn marker(&self) -> String {
         self.screen.paint(ui::BOLD, "> ")
     }
-}
-
-/// `6 GB`, `2.5 GB`, `512 MB`: for limits, where two decimals are noise.
-pub fn short_size(bytes: u64) -> String {
-    if bytes < GIB {
-        return fmt_size(bytes);
-    }
-    let n = format!("{:.1}", bytes as f64 / GIB as f64);
-    format!("{} GB", n.strip_suffix(".0").unwrap_or(&n))
 }
 
 fn plural(n: usize, one: &str) -> String {
@@ -178,30 +179,47 @@ pub fn short_command(e: &Entry, home: Option<&str>) -> String {
     c
 }
 
-/// What the first job in the queue is waiting for. Its `--start-gb` and
-/// `--gpu-slots` are not in the ledger, so this machine's settings stand in.
+/// What `head`, the first waiting job of its class, is waiting for. Its
+/// `--start-gb` and `--gpu-slots` are not in the ledger, so this machine's
+/// settings stand in.
 fn why_waiting(l: &Ledger, head: &Entry, s: &Settings, available: u64, now_ms: u64) -> String {
+    let ramp_ms = s.ramp.as_millis() as u64;
+    let class = head.class_at(now_ms, ramp_ms);
+    let limits = match class {
+        Class::Light => s.light,
+        Class::Heavy => s.heavy,
+    };
     let params = AdmitParams {
         slots: if head.slots > 0 { head.slots } else { s.slots },
-        need: s.start.max(s.floor),
-        ramp_ms: s.ramp.as_millis() as u64,
+        heavy_slots: s.heavy_slots,
+        need: limits.start.max(s.floor),
+        ramp_ms,
         gpu_slots: s.gpu_slots,
     };
     match ledger::admit(l, head.id, available, &params, now_ms) {
-        Decision::Admit => "the next job should start any moment".into(),
+        Decision::Admit => format!("the next {class} job should start any moment"),
         Decision::Wait(WaitReason::Slots { running, slots }) => {
-            format!("the next job starts when a slot frees up ({running} of {slots} in use)")
+            format!(
+                "the next {class} job starts when a slot frees up ({running} of {slots} in use)"
+            )
         }
         Decision::Wait(WaitReason::GpuSlots { running, slots }) => {
-            format!("the next job needs a GPU slot ({running} of {slots} in use)")
+            format!("the next {class} job needs a GPU slot ({running} of {slots} in use)")
         }
+        Decision::Wait(WaitReason::HeavySlots { running, slots }) => {
+            format!("the next heavy job needs a heavy slot ({running} of {slots} in use)")
+        }
+        Decision::Wait(WaitReason::HeavyNext) => {
+            "the next light job makes room for a heavy one".into()
+        }
+        // "Usable": without what jobs that just started have reserved.
         Decision::Wait(WaitReason::Memory { available, need }) => format!(
-            "the next job needs {} free; {} is, after what new jobs have reserved",
+            "the next {class} job needs {} free, {} is usable",
             short_size(need),
             short_size(available)
         ),
         Decision::Wait(WaitReason::ExclusiveRunning) => {
-            "an exclusive job is running; the next one starts when it ends".into()
+            format!("an exclusive job is running; the next {class} job starts after it")
         }
         Decision::Wait(WaitReason::NeedsExclusive { running }) => format!(
             "the next job runs alone; it starts when {} ended",
@@ -211,7 +229,9 @@ fn why_waiting(l: &Ledger, head: &Entry, s: &Settings, available: u64, now_ms: u
                 format!("all {running} running jobs have")
             }
         ),
-        Decision::Wait(r @ WaitReason::Queue { .. }) => r.to_string(),
+        Decision::Wait(WaitReason::Queue { .. }) => {
+            format!("the next {class} job may not pass the ones queued before it")
+        }
     }
 }
 
@@ -291,6 +311,11 @@ fn table(v: &View, columns: &[Column], jobs: &[(&Entry, Vec<String>)]) -> String
         for (on, tag, style) in [
             (e.state == State::Killing, "[stopping]", ui::RED),
             (e.exclusive, "[exclusive]", ui::YELLOW),
+            (
+                e.class_at(v.now_ms, v.ramp_ms) == Class::Heavy,
+                "[heavy]",
+                ui::YELLOW,
+            ),
             (e.gpu, "[gpu]", ui::YELLOW),
         ] {
             if on {
@@ -334,12 +359,13 @@ pub fn text(sample: &Sample, s: &Settings, v: &View) -> String {
             None => cwd,
         }
     };
-    let need = s.start.max(s.floor).max(s.reserve);
+    let need = |l: &Limits| l.start.max(s.floor).max(l.reserve);
+    let class = |e: &Entry| e.class_at(v.now_ms, v.ramp_ms);
 
-    // Green: a job can start. Yellow: jobs have to wait. Red: jobs get killed.
+    // Green: a light job can start. Yellow: jobs have to wait. Red: jobs get killed.
     let level = if available < s.floor {
         ui::RED
-    } else if available < need {
+    } else if available < need(&s.light) {
         ui::YELLOW
     } else {
         ui::GREEN
@@ -365,7 +391,13 @@ pub fn text(sample: &Sample, s: &Settings, v: &View) -> String {
     );
 
     out += &label("Slots");
-    out += &format!("{} of {} in use", running.len(), s.slots);
+    let heavy = running.iter().filter(|e| class(e) == Class::Heavy).count();
+    let heavy_slots = s.heavy_slots.max(s.gpu_slots).min(s.slots);
+    out += &format!(
+        "{} of {} in use, heavy {heavy} of {heavy_slots}",
+        running.len(),
+        s.slots
+    );
     if !queue.is_empty() {
         out += &format!(", {} waiting", plural(queue.len(), "job"));
     }
@@ -375,16 +407,22 @@ pub fn text(sample: &Sample, s: &Settings, v: &View) -> String {
         out += &label("GPU");
         out += &format!("{gpu_busy} of {} in use\n", s.gpu_slots);
     }
-    out += &label("Limits");
-    out += &scr.paint(
-        ui::DIM,
-        &format!(
-            "jobs start at {} free, newest is killed under {}, max {} each",
-            short_size(need),
-            short_size(s.floor),
-            short_size(s.max)
-        ),
+    for (name, l) in [("Light", &s.light), ("Heavy", &s.heavy)] {
+        let limits = format!(
+            "starts at {} free, killed at {}",
+            short_size(need(l)),
+            short_size(l.max)
+        );
+        out += &label(name);
+        out += &scr.paint(ui::DIM, &limits);
+        out += "\n";
+    }
+    out += &label("Floor");
+    let floor = format!(
+        "under {} free, the newest job is killed, light ones first",
+        short_size(s.floor)
     );
+    out += &scr.paint(ui::DIM, &floor);
     out += "\n\n";
 
     if running.is_empty() && queue.is_empty() {
@@ -409,15 +447,20 @@ pub fn text(sample: &Sample, s: &Settings, v: &View) -> String {
             .collect();
         out += &table(v, RUNNING, &jobs);
     }
-    if let Some(head) = queue.first() {
+    if !queue.is_empty() {
         if !running.is_empty() {
             out += "\n";
         }
-        out += &format!(
-            "{}: {}\n",
-            scr.paint(ui::BOLD, "Waiting"),
-            why_waiting(l, head, s, available, v.now_ms)
-        );
+        out += &scr.paint(ui::BOLD, "Waiting");
+        for (i, c) in [Class::Light, Class::Heavy]
+            .into_iter()
+            .filter_map(|c| queue.iter().find(|e| class(e) == c))
+            .enumerate()
+        {
+            out += if i == 0 { ": " } else { "         " };
+            out += &why_waiting(l, c, s, available, v.now_ms);
+            out += "\n";
+        }
         let jobs: Vec<_> = queue
             .iter()
             .enumerate()
@@ -484,6 +527,7 @@ pub fn main(a: StatusArgs) -> i32 {
             },
             home,
             now_ms: sample.now_ms,
+            ramp_ms: settings.ramp.as_millis() as u64,
             selected: None,
         };
         ui::print(&text(&sample, &settings, &view));
@@ -495,6 +539,7 @@ pub fn main(a: StatusArgs) -> i32 {
 mod tests {
     use super::*;
     use crate::config::Machine;
+    use crate::units::GIB;
 
     fn e(id: u64, state: State) -> Entry {
         Entry {
@@ -515,6 +560,7 @@ mod tests {
             kill_request: None,
             slots: 1,
             gpu: id == 1,
+            class: None,
         }
     }
 
@@ -524,7 +570,7 @@ mod tests {
         width: None,
     };
 
-    /// `text` on a 24 GB machine (2 slots) with 13 GB available, two minutes in.
+    /// `text` on a 24 GB machine (4 slots, 1 heavy) with 13 GB available, two minutes in.
     fn shown(entries: Vec<Entry>, screen: Screen) -> String {
         let sample = Sample {
             ledger: Ledger {
@@ -544,6 +590,7 @@ mod tests {
             screen,
             home: Some("/Users/me".into()),
             now_ms: 125_000,
+            ramp_ms: 60_000,
             selected: Some(4),
         };
         text(&sample, &s, &v)
@@ -572,9 +619,12 @@ mod tests {
             t.starts_with("Memory  13 GB free of 24 GB, 11 GB used\n"),
             "{t}"
         );
-        assert!(t.contains("Slots   2 of 2 in use, 1 job waiting\n"), "{t}");
         assert!(
-            t.contains("Waiting: the next job starts when a slot frees up (2 of 2 in use)\n"),
+            t.contains("Slots   2 of 4 in use, heavy 0 of 1, 1 job waiting\n"),
+            "{t}"
+        );
+        assert!(
+            t.contains("Waiting: the next light job starts when a slot frees up (2 of 2 in use)\n"),
             "{t}"
         );
         assert_eq!(t.matches(&jobs[0].command).count(), 3, "{t}");
@@ -608,7 +658,7 @@ mod tests {
         let mut alone = e(2, State::Waiting);
         let t = shown(vec![e(1, State::Running), alone.clone()], PIPED);
         assert!(t.contains("GPU     1 of 1 in use\n"), "{t}");
-        assert!(t.contains("  [gpu] job 1\n"), "{t}");
+        assert!(t.contains("  [heavy] [gpu] job 1\n"), "{t}");
         assert!(t.contains("  [exclusive] job 2\n"), "{t}");
         assert!(
             t.contains("the next job runs alone; it starts when the running job has ended"),
@@ -617,9 +667,39 @@ mod tests {
         alone.exclusive = false;
         alone.reserve = 20 * GIB;
         let t = shown(vec![alone], PIPED);
-        assert!(t.contains("the next job needs 20 GB free; 13 GB is"), "{t}");
+        assert!(
+            t.contains("the next heavy job needs 20 GB free, 13 GB is usable"),
+            "{t}"
+        );
         assert!(!t.contains("Running"), "{t}");
         assert!(shown(vec![], PIPED).ends_with("\n\nNo jobs running or waiting.\n"));
+    }
+
+    #[test]
+    fn each_class_has_its_reason() {
+        let mut heavy = cargo(3, State::Running);
+        heavy.class = Some(Class::Heavy);
+        let mut next = cargo(4, State::Waiting);
+        next.class = Some(Class::Heavy);
+        next.slots = 4;
+        let mut light = cargo(5, State::Waiting);
+        light.reserve = 20 * GIB;
+        light.class = Some(Class::Light);
+        light.slots = 4;
+        let t = shown(vec![heavy, next, light], PIPED);
+        assert!(
+            t.contains(
+                "Waiting: the next light job needs 20 GB free, 13 GB is usable\n         \
+                 the next heavy job needs a heavy slot (1 of 1 in use)\n"
+            ),
+            "{t}"
+        );
+        assert!(t.contains("in use, heavy 1 of 1, 2 jobs waiting"), "{t}");
+        assert_eq!(t.matches("[heavy] ").count(), 2, "{t}");
+        assert!(
+            t.contains("Light   starts at 4.4 GB free, killed at 4 GB\n"),
+            "{t}"
+        );
     }
 
     #[test]
@@ -652,7 +732,11 @@ mod tests {
         });
         let v = report(&l, &s, 16 * GIB, 8 * GIB, &[], "/state");
         assert_eq!(v["available_bytes"], 8 * GIB);
-        assert_eq!(v["settings"]["slots"], 1);
+        assert_eq!(v["settings"]["slots"], 2);
+        assert_eq!(v["settings"]["max_bytes"], 8 * GIB);
+        assert_eq!(v["settings"]["light_max_bytes"], 4 * GIB);
+        assert_eq!(v["running"][0]["class"], "heavy", "it uses the GPU");
+        assert_eq!(v["queued"][0]["class"], "light");
         assert_eq!(v["running"][0]["rss_bytes"], 123);
         assert_eq!(v["running"][0]["peak_bytes"], 456);
         assert_eq!(v["running"][0]["state"], "running");

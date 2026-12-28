@@ -254,6 +254,7 @@ fn exit_code_passes_through() {
     let out = env.run(&["run", "--", "definitely-not-a-command-xyz"]);
     assert_eq!(code(&out), 127);
     assert!(stderr(&out).contains("cannot run"), "{}", stderr(&out));
+    assert!(stderr(&out).contains("sh -c"), "{}", stderr(&out));
     // The child sees the cargo defaults, but not over values already set.
     let out = env
         .memgate()
@@ -378,6 +379,11 @@ fn killed_at_the_rss_cap() {
     let err = stderr(&out);
     assert!(err.contains("over the cap of 20 MB"), "{err}");
     assert!(err.contains("peak"), "{err}");
+    assert!(
+        err.contains("memgate run --heavy -- "),
+        "says what to do: {err}"
+    );
+    assert!(err.contains("memgate guide"), "{err}");
     assert!(t0.elapsed() < Duration::from_secs(10));
 }
 
@@ -976,8 +982,8 @@ fn config_init_does_not_overwrite() {
     );
     let written = fs::read_to_string(&cfg).unwrap();
     assert!(
-        written.contains("# max_gb = 24"),
-        "64 GB fake RAM gives a 24 GB cap:\n{written}"
+        written.contains("# max_gb = 32"),
+        "64 GB fake RAM gives a 32 GB heavy cap:\n{written}"
     );
     assert!(written.contains("[profile.release]"));
 
@@ -1040,7 +1046,7 @@ fn config_check_names_unknown_keys() {
     assert_eq!(code(&out), 2);
     assert!(stderr(&out).contains("`slots`"), "{}", stderr(&out));
 
-    // A broken config file stops jobs with the same one-line error, not a panic.
+    // A broken config file stops jobs with the same error and a hint, not a panic.
     fs::write(&bad, "slotz = 2\n").unwrap();
     let out = env
         .memgate()
@@ -1054,7 +1060,8 @@ fn config_check_names_unknown_keys() {
         err.starts_with("memgate: ") && err.contains("unknown key `slotz`"),
         "{err}"
     );
-    assert_eq!(err.trim().lines().count(), 1, "{err}");
+    assert!(err.contains("the command was not run"), "{err}");
+    assert_eq!(err.trim().lines().count(), 3, "{err}");
 
     let good = env.path("good.toml");
     fs::write(
@@ -1444,7 +1451,13 @@ fn status_is_live_in_a_terminal_and_shows_logs() {
     // SAFETY: openpty fills in two descriptors that the Files below then own.
     let (mut master, slave) = unsafe {
         let none = std::ptr::null_mut();
-        let r = libc::openpty(&mut master, &mut slave, none, none.cast(), &mut size);
+        let r = libc::openpty(
+            &mut master,
+            &mut slave,
+            none,
+            none.cast(),
+            std::ptr::from_mut(&mut size),
+        );
         assert_eq!(r, 0, "{}", std::io::Error::last_os_error());
         libc::fcntl(master, libc::F_SETFD, libc::FD_CLOEXEC);
         (fs::File::from_raw_fd(master), fs::File::from_raw_fd(slave))
@@ -1504,4 +1517,72 @@ fn status_is_live_in_a_terminal_and_shows_logs() {
     drop(master);
     reader.join().unwrap();
     assert_eq!(code(&finish(job)), 0);
+}
+
+#[test]
+fn light_jobs_do_not_wait_for_heavy_ones() {
+    let env = Env::new();
+    let wait = "while [ ! -e stop ]; do sleep 0.05; done";
+    let heavy = ["run", "--slots", "3", "--heavy", "--", "sh", "-c", wait];
+    let first = env.spawn(&heavy);
+    let v = env.running(1);
+    assert_eq!(v["running"][0]["class"], "heavy");
+    let second = env.spawn(&heavy);
+    env.queued(1);
+
+    let out = env.run(&["run", "--slots", "3", "--", "sh", "-c", "exit 4"]);
+    assert_eq!(code(&out), 4);
+    assert!(!stderr(&out).contains("waiting"), "{}", stderr(&out));
+
+    let text = env.run(&["status"]);
+    let text = String::from_utf8_lossy(&text.stdout).into_owned();
+    assert!(
+        text.contains("the next heavy job needs a heavy slot"),
+        "{text}"
+    );
+    fs::write(env.path("stop"), "").unwrap();
+    assert_eq!(code(&finish(first)), 0);
+    let out = finish(second);
+    assert_eq!(code(&out), 0);
+    let err = stderr(&out);
+    assert!(err.contains("1 of 1 heavy slots busy"), "{err}");
+    assert!(err.contains("a heavy job because of --heavy"), "{err}");
+    assert!(err.contains("start by itself"), "{err}");
+}
+
+#[test]
+fn a_mistyped_command_fails_without_queueing() {
+    let env = Env::new();
+    let blocker = env.spawn(&["run", "--slots", "1", "--", "sleep", "3"]);
+    env.running(1);
+    let t0 = Instant::now();
+    let out = env.run(&["run", "--slots", "1", "--", "statsu"]);
+    assert_eq!(code(&out), 127);
+    assert!(t0.elapsed() < Duration::from_secs(2), "it did not wait");
+    assert!(
+        stderr(&out).contains("memgate's own commands"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(code(&finish(blocker)), 0);
+}
+
+#[test]
+fn guide_follows_the_settings() {
+    let env = Env::new();
+    let cfg = env.path("config.toml");
+    fs::write(&cfg, "slots = 5\nheavy_slots = 2\nlight_max_gb = 3\n").unwrap();
+    let out = env
+        .memgate()
+        .env("MEMGATE_CONFIG", &cfg)
+        .arg("guide")
+        .output()
+        .unwrap();
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("At most 5 jobs run at once, 2 of them heavy"),
+        "{text}"
+    );
+    assert!(text.contains("up to 3 GB each"), "{text}");
 }

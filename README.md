@@ -22,19 +22,23 @@ ledger file, with no daemon:
 
 - **Slots.** At most `--slots` guarded jobs run at once, machine-wide.
   The others wait in a fair first-in, first-out queue.
+- **Light and heavy jobs.** Builds and tests are light: a small memory cap,
+  several at once. Training runs and huge links are heavy: a large cap, one
+  at a time. Each class has its own queue, so builds don't wait for hours
+  behind a training run.
 - **Admission by memory.** A job starts only when enough memory is
   available, after subtracting what jobs that just started are about to use.
 - **Per-job cap.** A job whose process tree passes `--max-gb` is killed
   (exit code 137, reason on stderr). Only that job is killed.
 - **Machine floor.** When available memory falls under `--floor-gb`, the
-  most recently started job is killed first, one at a time, so the oldest
-  work survives. `--retry N` puts a job killed this way back in the queue.
+  most recently started light job is killed first, one at a time, and heavy
+  jobs last, so the most expensive work survives. `--retry N` puts a job killed this way back in the queue.
 - **Nothing left behind.** The command runs in its own process group;
   memgate stops the whole tree, forwards Ctrl-C and SIGTERM, and the next
   memgate cleans up after one that was itself killed.
-- **Cargo-friendly defaults.** `CARGO_BUILD_JOBS`, `RUST_TEST_THREADS`,
-  `NEXTEST_TEST_THREADS` and `CARGO_INCREMENTAL=0` are set when they aren't
-  already, scaled to the machine.
+- **Fewer processes per job.** Cargo, CMake, Go, cargo test, nextest, vitest
+  and `pytest -n auto` are told to use a few processes, scaled to the
+  machine, unless you already set their variables.
 
 ## Install
 
@@ -86,7 +90,9 @@ memgate status
 When memgate has to wait, it says why:
 
 ```text
-memgate: waiting: 2 of 2 slots busy
+memgate: waiting: 4 of 4 slots busy
+memgate: this is normal and it will start by itself: don't cancel it, rerun it or go around memgate
+memgate: see the queue: memgate status --once; rules and limits: memgate guide
 memgate: starting after 41.2s in the queue
 ...
 memgate: peak 3.42 GB, exit 0, 2m10s
@@ -95,16 +101,43 @@ memgate: peak 3.42 GB, exit 0, 2m10s
 and when it kills something:
 
 ```text
-memgate: killing `cargo build --release`: its memory 12.31 GB is over the cap of 12.00 GB
-memgate: peak 12.31 GB, killed at its cap, exit 137, 4m02s
+memgate: killing `cargo build --release`: its memory 4.11 GB is over the cap of 4.00 GB
+memgate: exit 137 means memgate stopped this light job; the command itself did not fail
+memgate: light jobs get 4.00 GB. If it needs more, run it as a heavy job (up to 12.00 GB, 1 at a time):
+memgate:   memgate run --heavy -- cargo build --release
+memgate: or make it smaller: fewer workers (--jobs 2, --test-threads 2), or one package at a time
+memgate: all rules and limits: memgate guide
+memgate: peak 4.11 GB, killed at its cap, exit 137, 1m02s
 ```
 
-Give the same instruction to every agent or script that builds on the
-machine, for example in an agent's instructions file:
+### For AI agents
+
+`memgate guide` prints the rules (what to run through memgate, light or
+heavy, why waiting is normal, what each exit code asks for) with the limits of
+this machine. One line in the agents' instructions file is enough:
 
 ```text
-Run every cargo build/test/bench through memgate: `memgate -- cargo test`.
-It may wait for a free slot; that is expected.
+Run every build, test or other heavy command through memgate, for example
+`memgate -- pnpm build`. Read `memgate guide` before the first one.
+```
+
+## Light and heavy jobs
+
+| | Light (default) | Heavy |
+| --- | --- | --- |
+| For | builds, tests, linters, bundlers | training, fat-LTO links, anything over the light cap |
+| Killed at | `light_max_gb`, 4 GB | `max_gb`, half of the RAM |
+| Starts when free | `floor_gb` + `light_reserve_gb` (2 GB) | `start_gb`, a quarter of the RAM |
+| At once | the rest of `slots` | `heavy_slots`, 1 |
+
+A job is heavy if it has `--heavy`, `--gpu`, a `--max-gb` over the light cap
+(also from `MEMGATE_MAX_GB` or a profile), `MEMGATE_CLASS=heavy`, or
+`class = "heavy"` in its profile. `--light` overrides all of these.
+
+```sh
+memgate -- pnpm build                               # light
+memgate run --heavy -- python train.py              # heavy, killed at half of the RAM
+memgate run --max-gb 16 -- python train.py          # heavy, killed at 16 GB
 ```
 
 ## Examples
@@ -114,10 +147,10 @@ It may wait for a free slot; that is expected.
 ```sh
 memgate -- cargo test --workspace
 memgate -- cargo nextest run          # NEXTEST_TEST_THREADS is set too
-memgate run --max-gb 4 -- cargo clippy --all-targets
+memgate -- cargo clippy --all-targets
 
 # Fat-LTO release builds for two targets at once need fewer jobs and a higher cap:
-memgate run --jobs 2 --max-gb 12 -- \
+memgate run --heavy --jobs 2 -- \
     cargo build --release --target aarch64-apple-darwin --target x86_64-apple-darwin
 ```
 
@@ -126,6 +159,22 @@ already exported. Values from the config file, a profile, `MEMGATE_JOBS`
 or the defaults only fill in variables that are unset, so with
 `CARGO_BUILD_JOBS=2` exported, `memgate -- cargo build` builds with 2 jobs
 and `memgate --jobs 6 -- cargo build` with 6. `--no-env` sets nothing.
+
+### Other tools
+
+```sh
+memgate -- pnpm build
+memgate -- npm test
+memgate -- make -j4
+memgate -- sh -c 'cd app && go build ./...'
+```
+
+The queue and the memory cap work the same for every command. `--jobs` also
+limits CMake (`CMAKE_BUILD_PARALLEL_LEVEL`) and Go (`GOMAXPROCS`), and
+`--test-threads` vitest (`VITEST_MAX_WORKERS`) and `pytest -n auto`
+(`PYTEST_XDIST_AUTO_NUM_WORKERS`). Others, such as npm scripts, pnpm and
+make, have no variable that is safe to set for everyone: pass their own
+option, and avoid a bare `make -j`, which has no limit.
 
 ### Sequential or parallel
 
@@ -169,15 +218,17 @@ memgate: batch: 2 ok, 1 failed, 0 not run (1m31s)
 ```text
 $ memgate status
 Memory  █████████░░░░░░░░░░░  12.8 GB free of 24 GB, 11.2 GB used
-Slots   2 of 2 in use, 1 job waiting
-Limits  jobs start at 6 GB free, newest is killed under 2.4 GB, max 9 GB each
+Slots   2 of 2 in use, heavy 0 of 1, 1 job waiting
+Light   starts at 4.4 GB free, killed at 4 GB
+Heavy   starts at 6 GB free, killed at 12 GB
+Floor   under 2.4 GB free, the newest job is killed, light ones first
 
 Running
     PID   TIME   MEMORY     PEAK  FOLDER          COMMAND
   81234  2m10s  3.10 GB  3.52 GB  code/server     cargo build --release
   81302  12.0s  1.02 GB  1.02 GB  client (login)  cargo test
 
-Waiting: the next job starts when a slot frees up (2 of 2 in use)
+Waiting: the next light job starts when a slot frees up (2 of 2 in use)
   #    PID  WAITED  FOLDER       COMMAND
   1  81377    8.1s  code/server  [exclusive] cargo bench
 ```
@@ -194,7 +245,7 @@ already goes to, as in `memgate -- cargo build > build.log 2>&1`. This works
 for jobs that are already running. A job that prints to a terminal or into a
 pipe (`| tail`) has no log to show, and the view says so.
 
-The memory line is green when a job can start, yellow when jobs have to
+The memory line is green when a light job can start, yellow when jobs have to
 wait for memory, and red under the floor. `FOLDER` is the end of the job's
 working directory, or `repo (name)` in a `.claude/worktrees/name` checkout.
 Commands are cut to the width of the terminal; `--wide` shows them, and the
@@ -228,13 +279,17 @@ or bar. `NO_COLOR` turns colors off.
 
 | Option | Environment | Config key | Default |
 | --- | --- | --- | --- |
-| `--max-gb SIZE` | `MEMGATE_MAX_GB` | `max_gb` | 3/8 of RAM |
+| `--heavy`, `--light` | `MEMGATE_CLASS` | `class` | auto (see above) |
+| `--max-gb SIZE` | `MEMGATE_MAX_GB` | `max_gb` (heavy) | 1/2 of RAM |
+| | `MEMGATE_LIGHT_MAX_GB` | `light_max_gb` | 4 GB, at most `max_gb` |
+| | `MEMGATE_LIGHT_RESERVE_GB` | `light_reserve_gb` | 2 GB, at most 1/12 of RAM |
 | `--floor-gb SIZE` | `MEMGATE_FLOOR_GB` | `floor_gb` | 1/10 of RAM, at least 1 GB |
-| `--start-gb SIZE` | `MEMGATE_START_GB` | `start_gb` | 1/4 of RAM |
-| `--reserve-gb SIZE` | `MEMGATE_RESERVE_GB` | `reserve_gb` | same as start |
-| `--slots N` | `MEMGATE_SLOTS` | `slots` | 1 per 12 GB of RAM, at least 1 |
+| `--start-gb SIZE` | `MEMGATE_START_GB` | `start_gb` (heavy) | 1/4 of RAM |
+| `--reserve-gb SIZE` | `MEMGATE_RESERVE_GB` | `reserve_gb` (heavy) | same as start |
+| `--slots N` | `MEMGATE_SLOTS` | `slots` | 1 per 6 GB of RAM, at most 1 per 2 CPUs (2 on small ones) |
+| `--heavy-slots N` | `MEMGATE_HEAVY_SLOTS` | `heavy_slots` | 1 |
 | `--retry N` | `MEMGATE_RETRY` | `retry` | 0 |
-| `--jobs N` | `MEMGATE_JOBS` | `jobs` | 1 per 4 GB of RAM, at most the CPU count |
+| `--jobs N` | `MEMGATE_JOBS` | `jobs` | 1 per 6 GB of RAM (heavy: 4 GB), at most the CPU count |
 | `--test-threads N` | `MEMGATE_TEST_THREADS` | `test_threads` | 1 per 6 GB of RAM, at most the CPU count |
 | `--gpu` | `MEMGATE_GPU=1` | `gpu = true` | off |
 | `--gpu-slots N` | `MEMGATE_GPU_SLOTS` | `gpu_slots` | 1 |
@@ -250,8 +305,9 @@ or bar. `NO_COLOR` turns colors off.
 | `--profile NAME` | `MEMGATE_PROFILE` | `[profile.NAME]` | none |
 
 Sizes are in GB unless they have a unit: `9`, `2.5`, `512M`, `12G`
-(binary units: 1G = 1024M). On a 24 GB machine the defaults are a 9 GB cap,
-a 2.4 GB floor, 6 GB to start, 2 slots, 6 build jobs and 4 test threads.
+(binary units: 1G = 1024M). `max_gb`, `start_gb` and `reserve_gb` at the top
+of the config file are for heavy jobs; as a flag, a variable or in a profile
+they are for the job at hand, whatever its class.
 
 Run-only flags: `--exclusive` and `-q/--quiet` (only errors and kill
 reasons are printed).
@@ -274,15 +330,17 @@ The first file that exists is used. `memgate config init` writes a
 commented file with this machine's defaults to the first location.
 
 ```toml
-slots = 2
-max_gb = 9
+slots = 4                 # all jobs
+heavy_slots = 1           # of those, heavy ones
+light_max_gb = 4
+max_gb = 12               # heavy jobs
 floor_gb = 2.5
 start_gb = "6G"           # numbers are GB; strings may carry a unit
 env = true                # set the cargo defaults for jobs
 
 # memgate run --profile release -- cargo build --release
 [profile.release]
-max_gb = 12
+class = "heavy"
 jobs = 2
 
 [profile.tests]
@@ -306,12 +364,15 @@ $ MEMGATE_SLOTS=1 memgate config show --profile release
 Config file ~/Library/Application Support/memgate/config.toml
 Profile     release
 
-SETTING          VALUE     FROM
-max_gb           12.00 GB  profile release
-floor_gb         2.40 GB   default
-start_gb         6.00 GB   default
-reserve_gb       6.00 GB   default
-slots            1         env MEMGATE_SLOTS
+A job run like this is heavy: it starts when 6 GB is free and is killed at 12 GB
+
+SETTING           VALUE     FROM
+class             heavy     profile release
+max_gb            12.00 GB  default
+floor_gb          2.40 GB   default
+start_gb          6.00 GB   default
+reserve_gb        6.00 GB   default
+slots             1         env MEMGATE_SLOTS
 ...
 ```
 
@@ -391,13 +452,12 @@ directly, and Ctrl-Z suspends memgate together with it.
 Metal and other GPU work can saturate the GPU and stall the window server
 even when memory is fine. Mark such jobs with `--gpu` (or `MEMGATE_GPU=1`,
 or `gpu = true` in a profile): at most `gpu_slots` (default 1) GPU jobs run
-machine-wide, and a GPU job also takes a normal slot. Admission is strict
-FIFO, so a GPU job waiting for the lane also holds back jobs queued behind
-it. `memgate status` and `status --json` show GPU jobs (`gpu`,
+machine-wide, and a GPU job also takes a normal slot. A GPU job is heavy
+unless it has `--light`; `gpu_slots` above `heavy_slots` raises that too. `memgate status` and `status --json` show GPU jobs (`gpu`,
 `settings.gpu_slots`, `settings.gpu_running`).
 
-Ledger compatibility: the `gpu` field is new. Older memgate versions drop
-it when they rewrite the ledger; the owning memgate writes it again on
+Ledger compatibility: older memgate versions don't know the `gpu` and `class`
+fields and drop them when they rewrite the ledger; the owning memgate writes it again on
 every poll, so the lane is only fully reliable once every caller is
 upgraded.
 

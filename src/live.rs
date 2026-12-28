@@ -15,7 +15,7 @@ use crate::ledger::{Entry, Ledger, State, Store};
 use crate::status::{self, Sample, View};
 use crate::sys::{self, Output, Proc};
 use crate::ui::{self, Screen};
-use crate::units::{fmt_dur, fmt_size};
+use crate::units::{fmt_dur, fmt_size, short_size};
 use crate::{signals, tree};
 
 /// How much of the end of a log is read.
@@ -379,8 +379,8 @@ impl Log {
         let pid = format!("PID {}", job.owner_pid);
         let rest = format!(
             "  {state}  ({} free of {})",
-            status::short_size(sample.available),
-            status::short_size(sample.total)
+            short_size(sample.available),
+            short_size(sample.total)
         );
         let folder = status::place(&ui::one_line(&job.cwd), home);
         let command = ui::one_line(&status::short_command(job, home));
@@ -551,6 +551,7 @@ pub fn run(store: &Store, settings: &Settings, home: Option<String>, every: Dura
             },
             home: home.clone(),
             now_ms: sample.now_ms,
+            ramp_ms: settings.ramp.as_millis() as u64,
             selected: app.selected,
         };
         draw(&app.frame(&sample, settings, &view, cols, rows));
@@ -603,6 +604,7 @@ mod tests {
                 kill_request: None,
                 slots: 2,
                 gpu: false,
+                class: None,
             })
             .collect();
         Sample {
@@ -630,6 +632,7 @@ mod tests {
             },
             home: None,
             now_ms: sample.now_ms,
+            ramp_ms: 60_000,
             selected: app.selected,
         };
         let lines = app.frame(sample, &s, &v, 80, rows);

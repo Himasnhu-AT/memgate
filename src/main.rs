@@ -14,6 +14,7 @@ mod batch;
 mod cli;
 mod config;
 mod config_cmd;
+mod guide;
 mod hang;
 mod job;
 mod ledger;
@@ -48,6 +49,7 @@ fn main() {
         Cmd::Batch(a) => batch::main(a),
         Cmd::Status(a) => status::main(a),
         Cmd::Config(a) => config_cmd::main(a.command),
+        Cmd::Guide => guide::main(),
         Cmd::Completions(a) => {
             clap_complete::generate(
                 a.shell,
@@ -82,7 +84,7 @@ pub(crate) fn is_nested(store: &Store) -> bool {
 }
 
 pub(crate) fn job_env(s: &Settings) -> Vec<(String, String)> {
-    config::cargo_env(&|k| std::env::var_os(k).is_some(), s)
+    config::tool_env(&|k| std::env::var_os(k).is_some(), s)
 }
 
 fn run(a: RunArgs) -> i32 {
@@ -92,6 +94,8 @@ fn run(a: RunArgs) -> i32 {
         Ok(r) => r.settings,
         Err(e) => {
             note!("memgate: {e}");
+            note!("memgate: the command was not run. Settings and where they come from:");
+            note!("memgate:   memgate config show, memgate config check, memgate guide");
             return 2;
         }
     };
