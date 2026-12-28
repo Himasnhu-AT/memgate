@@ -20,6 +20,10 @@ project follows [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- `memgate status` updates live in a terminal until you press `q`. Choose a
+  job and press enter to follow the file its output goes to. `-i SECS` sets
+  the interval; `--once` prints once, as do `--json`, `--wide` and piped
+  output.
 - `memgate status --wide` (`-w`) shows full commands and folders.
 
 ## [0.2.0] - 2026-12-12

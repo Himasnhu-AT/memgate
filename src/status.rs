@@ -1,5 +1,6 @@
 //! `memgate status`: what is running and queued, machine-wide.
 
+use std::io;
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -7,14 +8,16 @@ use serde_json::{json, Value};
 use crate::cli::StatusArgs;
 use crate::config::{self, Overrides, Settings};
 use crate::job::now_ms;
-use crate::ledger::{self, AdmitParams, Decision, Entry, Ledger, State, WaitReason};
+use crate::ledger::{self, AdmitParams, Decision, Entry, Ledger, State, Store, WaitReason};
+use crate::live;
 use crate::sys::{self, Proc};
+use crate::terminal;
 use crate::tree;
 use crate::ui::{self, Screen};
 use crate::units::{fmt_dur, fmt_size, GIB};
 
 /// A job's RSS now, measured from its process tree when it has one.
-fn live_rss(e: &Entry, procs: &[Proc]) -> u64 {
+pub fn live_rss(e: &Entry, procs: &[Proc]) -> u64 {
     match e.child_pid {
         Some(pid) => tree::total_rss(&tree::members(procs, pid)),
         None => e.rss,
@@ -89,14 +92,44 @@ pub fn report(
 }
 
 /// How the text report is drawn.
-struct View {
-    screen: Screen,
-    home: Option<String>,
-    now_ms: u64,
+pub struct View {
+    pub screen: Screen,
+    pub home: Option<String>,
+    pub now_ms: u64,
+    /// The job marked with `>` (live view).
+    pub selected: Option<u64>,
+}
+
+/// What the machine and the ledger looked like at one moment.
+pub struct Sample {
+    pub ledger: Ledger,
+    pub procs: Vec<Proc>,
+    pub total: u64,
+    pub available: u64,
+    pub now_ms: u64,
+}
+
+impl Sample {
+    pub fn take(store: &Store) -> io::Result<Sample> {
+        Ok(Sample {
+            ledger: store.read()?,
+            procs: sys::processes(),
+            total: sys::total_memory(),
+            available: sys::available_memory(),
+            now_ms: now_ms(),
+        })
+    }
+}
+
+impl View {
+    /// What the selected job's line starts with.
+    pub fn marker(&self) -> String {
+        self.screen.paint(ui::BOLD, "> ")
+    }
 }
 
 /// `6 GB`, `2.5 GB`, `512 MB`: for limits, where two decimals are noise.
-fn short_size(bytes: u64) -> String {
+pub fn short_size(bytes: u64) -> String {
     if bytes < GIB {
         return fmt_size(bytes);
     }
@@ -114,7 +147,7 @@ fn plural(n: usize, one: &str) -> String {
 
 /// Which project a job belongs to: the last two folders of its working
 /// directory, or `repo (name)` inside a `.claude/worktrees/name` checkout.
-fn place(cwd: &str, home: Option<&str>) -> String {
+pub fn place(cwd: &str, home: Option<&str>) -> String {
     if home == Some(cwd) {
         return "~".into();
     }
@@ -135,7 +168,7 @@ fn place(cwd: &str, home: Option<&str>) -> String {
 }
 
 /// The command with the job's own folder as `./` and the home folder as `~/`.
-fn short_command(e: &Entry, home: Option<&str>) -> String {
+pub fn short_command(e: &Entry, home: Option<&str>) -> String {
     let mut c = e.command.clone();
     for (dir, short) in [(Some(e.cwd.as_str()), "./"), (home, "~/")] {
         if let Some(d) = dir.filter(|d| d.len() > 1) {
@@ -247,7 +280,13 @@ fn table(v: &View, columns: &[Column], jobs: &[(&Entry, Vec<String>)]) -> String
     let used: usize = widths.iter().map(|w| w + 2).sum::<usize>() + 2;
     for (e, cells) in jobs {
         let cells: Vec<&str> = cells.iter().map(String::as_str).collect();
-        out += &line(&cells, true);
+        let row = line(&cells, true);
+        // The first column is right-aligned, so its line starts with two plain spaces.
+        out += &if v.selected == Some(e.id) {
+            v.marker() + row.strip_prefix("  ").unwrap_or(&row)
+        } else {
+            row
+        };
         let mut tag_len = 0;
         for (on, tag, style) in [
             (e.state == State::Killing, "[stopping]", ui::RED),
@@ -272,7 +311,15 @@ fn table(v: &View, columns: &[Column], jobs: &[(&Entry, Vec<String>)]) -> String
     out
 }
 
-fn text(l: &Ledger, s: &Settings, total: u64, available: u64, procs: &[Proc], v: &View) -> String {
+pub fn text(sample: &Sample, s: &Settings, v: &View) -> String {
+    let Sample {
+        ledger: l,
+        procs,
+        total,
+        available,
+        ..
+    } = sample;
+    let (total, available) = (*total, *available);
     let (running, queue) = (l.running(), l.queue());
     let scr = &v.screen;
     let label = |name: &str| scr.paint(ui::BOLD, &format!("{name:<8}"));
@@ -404,30 +451,42 @@ pub fn main(a: StatusArgs) -> i32 {
             return 1;
         }
     };
-    let ledger = match store.read() {
-        Ok(l) => l,
+    let screen = Screen::stdout();
+    let home = std::env::var("HOME").ok().filter(|h| h.len() > 1);
+    let dumb = std::env::var_os("TERM").is_none_or(|t| t == "dumb");
+    if screen.tty && !dumb && !(a.json || a.wide || a.once) && terminal::is_interactive() {
+        let every = Duration::from_secs_f64(a.interval.clamp(0.1, 3600.0));
+        return live::run(&store, &settings, home, every);
+    }
+    let sample = match Sample::take(&store) {
+        Ok(s) => s,
         Err(e) => {
             note!("memgate: cannot read the ledger: {e}");
             return 1;
         }
     };
-    let procs = sys::processes();
-    let (total, available) = (sys::total_memory(), sys::available_memory());
     if a.json {
         let dir = store.dir().display().to_string();
-        let v = report(&ledger, &settings, total, available, &procs, &dir);
+        let Sample {
+            ledger,
+            procs,
+            total,
+            available,
+            ..
+        } = &sample;
+        let v = report(ledger, &settings, *total, *available, procs, &dir);
         println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
     } else {
-        let mut screen = Screen::stdout();
-        if a.wide {
-            screen.width = None;
-        }
         let view = View {
-            screen,
-            home: std::env::var("HOME").ok().filter(|h| h.len() > 1),
-            now_ms: now_ms(),
+            screen: Screen {
+                width: screen.width.filter(|_| !a.wide),
+                ..screen
+            },
+            home,
+            now_ms: sample.now_ms,
+            selected: None,
         };
-        ui::print(&text(&ledger, &settings, total, available, &procs, &view));
+        ui::print(&text(&sample, &settings, &view));
     }
     0
 }
@@ -467,9 +526,15 @@ mod tests {
 
     /// `text` on a 24 GB machine (2 slots) with 13 GB available, two minutes in.
     fn shown(entries: Vec<Entry>, screen: Screen) -> String {
-        let l = Ledger {
-            entries,
-            ..Default::default()
+        let sample = Sample {
+            ledger: Ledger {
+                entries,
+                ..Default::default()
+            },
+            procs: Vec::new(),
+            total: 24 * GIB,
+            available: 13 * GIB,
+            now_ms: 125_000,
         };
         let s = Settings::defaults(Machine {
             total: 24 * GIB,
@@ -479,8 +544,9 @@ mod tests {
             screen,
             home: Some("/Users/me".into()),
             now_ms: 125_000,
+            selected: Some(4),
         };
-        text(&l, &s, 24 * GIB, 13 * GIB, &[], &v)
+        text(&sample, &s, &v)
     }
 
     fn cargo(id: u64, state: State) -> Entry {
@@ -512,6 +578,7 @@ mod tests {
             "{t}"
         );
         assert_eq!(t.matches(&jobs[0].command).count(), 3, "{t}");
+        assert_eq!(t.matches("\n> ").count(), 1, "job 4 is selected: {t}");
         assert!(t.contains("  /Users/me/code/app  "), "{t}");
         assert!(!t.contains('\x1b') && !t.contains('█'), "{t}");
     }

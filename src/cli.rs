@@ -36,7 +36,7 @@ const AFTER_HELP: &str = "\
 Examples:
   memgate -- cargo build               Build once a slot and memory are free
   memgate run --max-gb 12 -- make -j8  Kill the job if it uses more than 12 GB
-  memgate status                       See what is running and waiting
+  memgate status                       Watch running and waiting jobs
 
 Limits and other options: memgate run -h
 How it works, exit codes: memgate --help";
@@ -48,7 +48,8 @@ Examples:
   memgate run --exclusive -- cargo bench   Run with no other job beside it
   memgate run --profile release -- make    Use [profile.release] from the config file
   memgate batch -j 2 commands.txt          Run a list of commands, two at a time
-  memgate status                           See what is running and waiting
+  memgate status                           Watch running and waiting jobs, with logs
+  memgate status --once                    Print that once and exit
   memgate config init                      Write a config file to edit
 
 Exit codes:
@@ -109,7 +110,14 @@ Examples:
 Exit code: 0 if every command succeeded, 1 if any failed or was not run,
 128+N after signal N, 2 for usage or configuration errors.")]
     Batch(BatchArgs),
-    /// Show what is running, what is waiting, and why
+    /// Show what is running, what is waiting, and why (live)
+    #[command(after_help = "\
+In a terminal, status updates until you press q:
+  up/down  choose a job
+  enter    show its log (up/down scroll, tab switches files, esc goes back)
+
+Logs come from the file a job's output goes to. Output that goes to a
+terminal or a pipe is not kept, so it can't be shown.")]
     Status(StatusArgs),
     /// Show, create or check the settings
     Config(ConfigArgs),
@@ -320,9 +328,19 @@ pub struct StatusArgs {
     #[arg(long)]
     pub json: bool,
 
-    /// Show full commands and folders, even if lines wrap
+    /// Print once with full commands and folders, even if lines wrap
     #[arg(short, long, conflicts_with = "json")]
     pub wide: bool,
+
+    /// Print once and exit instead of updating live
+    ///
+    /// Output that does not go to a terminal is always printed once.
+    #[arg(long)]
+    pub once: bool,
+
+    /// Seconds between live updates
+    #[arg(short, long, short_alias = 'n', value_name = "SECS", value_parser = parse_secs, default_value = "1")]
+    pub interval: f64,
 }
 
 #[derive(Debug, Args)]
@@ -584,6 +602,15 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert!(parse(&["memgate", "status", "-w"]).is_ok());
+        for args in [&["-i", "0.5"], &["-n", "0.5"]] {
+            match parse(&["memgate", "status", args[0], args[1]])
+                .unwrap()
+                .command
+            {
+                Cmd::Status(s) => assert_eq!((s.interval, s.once), (0.5, false)),
+                other => panic!("{other:?}"),
+            }
+        }
         match parse(&["memgate", "config", "init", "--force"])
             .unwrap()
             .command

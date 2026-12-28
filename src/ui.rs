@@ -27,7 +27,7 @@ impl Screen {
         Screen {
             tty,
             color: tty && !dumb && !set("NO_COLOR"),
-            width: tty.then(|| columns().unwrap_or(100)),
+            width: tty.then(|| size().map_or(100, |(cols, _)| cols)),
         }
     }
 
@@ -40,14 +40,15 @@ impl Screen {
     }
 }
 
-/// The width of the terminal on stdout.
-fn columns() -> Option<usize> {
+/// Columns and rows of the terminal on stdout.
+pub fn size() -> Option<(usize, usize)> {
     // SAFETY: winsize is plain data that the ioctl fills in.
     let (r, size) = unsafe {
         let mut size: libc::winsize = std::mem::zeroed();
         (libc::ioctl(1, libc::TIOCGWINSZ, &mut size), size)
     };
-    (r == 0 && size.ws_col > 0).then_some(size.ws_col as usize)
+    (r == 0 && size.ws_col > 0 && size.ws_row > 0)
+        .then_some((size.ws_col as usize, size.ws_row as usize))
 }
 
 /// Prints to stdout, ignoring a reader that went away (`memgate status | head -1`).

@@ -1,6 +1,7 @@
 //! Linux: `/proc`.
 
 use std::fs;
+use std::path::PathBuf;
 
 use super::{parse_meminfo, parse_proc_stat, Proc, Stat};
 
@@ -56,4 +57,10 @@ pub fn processes() -> Vec<Proc> {
 pub fn proc_start(pid: i32) -> Option<u64> {
     let st = stat(pid)?;
     (st.state != 'Z' && st.state != 'X').then_some(st.start)
+}
+
+/// The path of the file open as `fd` in process `pid`; `None` for pipes and sockets.
+pub fn fd_path(pid: i32, fd: i32) -> Option<PathBuf> {
+    let path = fs::read_link(format!("/proc/{pid}/fd/{fd}")).ok()?;
+    path.is_absolute().then_some(path)
 }

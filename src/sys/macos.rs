@@ -1,8 +1,10 @@
 //! macOS: sysctl and libproc. Per-process memory is the physical footprint
 //! (`proc_pid_rusage`), at least the resident size.
 
-use std::ffi::CString;
+use std::ffi::{CStr, CString, OsStr};
 use std::mem::{size_of, zeroed};
+use std::os::unix::ffi::OsStrExt;
+use std::path::PathBuf;
 
 use libc::c_int;
 
@@ -143,4 +145,40 @@ pub fn processes() -> Vec<Proc> {
 pub fn proc_start(pid: i32) -> Option<u64> {
     let info = bsd_info(pid)?;
     (info.pbi_status != SZOMB).then(|| start_of(&info))
+}
+
+/// `struct vnode_fdinfowithpath` from `<sys/proc_info.h>`, which libc lacks.
+#[repr(C)]
+struct FdPath {
+    openflags: u32,
+    status: u32,
+    offset: i64,
+    kind: i32,
+    guardflags: u32,
+    vnode: libc::vnode_info_path,
+}
+
+/// `PROC_PIDFDVNODEPATHINFO` from `<sys/proc_info.h>`.
+const PIDFD_VNODE_PATH: c_int = 2;
+
+/// The path of the file open as `fd` in process `pid`; `None` for pipes and sockets.
+pub fn fd_path(pid: i32, fd: i32) -> Option<PathBuf> {
+    // SAFETY: FdPath is plain data; the kernel writes at most `size` bytes
+    // into it and ends the path with a NUL.
+    unsafe {
+        let mut info: FdPath = zeroed();
+        let size = size_of::<FdPath>() as c_int;
+        let n = libc::proc_pidfdinfo(
+            pid,
+            fd,
+            PIDFD_VNODE_PATH,
+            (&mut info as *mut FdPath).cast(),
+            size,
+        );
+        if n != size {
+            return None;
+        }
+        let path = CStr::from_ptr(info.vnode.vip_path.as_ptr().cast()).to_bytes();
+        (!path.is_empty()).then(|| PathBuf::from(OsStr::from_bytes(path)))
+    }
 }

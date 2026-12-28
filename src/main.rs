@@ -17,6 +17,7 @@ mod config_cmd;
 mod hang;
 mod job;
 mod ledger;
+mod live;
 mod signals;
 mod status;
 mod sys;

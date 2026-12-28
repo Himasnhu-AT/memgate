@@ -5,6 +5,7 @@
 //! available memory, and `MEMGATE_TEST_AVAILABLE_FILE` names a file holding
 //! the available MB, re-read on every check so tests can simulate pressure.
 
+use std::path::PathBuf;
 use std::sync::OnceLock;
 
 #[cfg(target_os = "linux")]
@@ -72,6 +73,36 @@ pub fn available_memory() -> u64 {
 /// A snapshot of every process the current user can see.
 pub fn processes() -> Vec<Proc> {
     platform::processes()
+}
+
+/// Where a process's stdout or stderr goes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Output {
+    File(PathBuf),
+    Terminal,
+    /// `/dev/null`.
+    Discarded,
+    /// A pipe or socket to another program, or a process we may not inspect.
+    Other,
+}
+
+/// Where file descriptor `fd` of process `pid` goes.
+pub fn output(pid: i32, fd: i32) -> Output {
+    let Some(path) = platform::fd_path(pid, fd) else {
+        return Output::Other;
+    };
+    if path.as_os_str() == "/dev/null" {
+        Output::Discarded
+    } else if ["/dev/tty", "/dev/pts/", "/dev/console"]
+        .iter()
+        .any(|t| path.to_string_lossy().starts_with(t))
+    {
+        Output::Terminal
+    } else if path.is_file() {
+        Output::File(path)
+    } else {
+        Output::Other
+    }
 }
 
 /// The start time of a live process, or `None` if it is gone or a zombie.
@@ -229,6 +260,26 @@ mod tests {
             !is_alive(me, self_start() + 1),
             "a different start time is a different process"
         );
+    }
+
+    #[test]
+    fn output_of_a_child_is_found() {
+        use std::process::{Command, Stdio};
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("a log");
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .stdout(std::fs::File::create(&log).unwrap())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id() as i32;
+        let found = (output(pid, 1), output(pid, 2));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(found.0, Output::File(log.canonicalize().unwrap()));
+        assert_eq!(found.1, Output::Discarded);
+        assert_eq!(output(pid, 1), Output::Other, "the process is gone");
     }
 
     #[test]
