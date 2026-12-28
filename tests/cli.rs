@@ -1046,7 +1046,7 @@ fn config_check_names_unknown_keys() {
     assert_eq!(code(&out), 2);
     assert!(stderr(&out).contains("`slots`"), "{}", stderr(&out));
 
-    // A broken config file stops jobs with the same one-line error, not a panic.
+    // A broken config file stops jobs with the same error and a hint, not a panic.
     fs::write(&bad, "slotz = 2\n").unwrap();
     let out = env
         .memgate()
@@ -1060,7 +1060,8 @@ fn config_check_names_unknown_keys() {
         err.starts_with("memgate: ") && err.contains("unknown key `slotz`"),
         "{err}"
     );
-    assert_eq!(err.trim().lines().count(), 1, "{err}");
+    assert!(err.contains("the command was not run"), "{err}");
+    assert_eq!(err.trim().lines().count(), 3, "{err}");
 
     let good = env.path("good.toml");
     fs::write(

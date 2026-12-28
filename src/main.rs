@@ -94,6 +94,8 @@ fn run(a: RunArgs) -> i32 {
         Ok(r) => r.settings,
         Err(e) => {
             note!("memgate: {e}");
+            note!("memgate: the command was not run. Settings and where they come from:");
+            note!("memgate:   memgate config show, memgate config check, memgate guide");
             return 2;
         }
     };
