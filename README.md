@@ -79,7 +79,7 @@ memgate -- cargo build --release
 # Options go before the command (or before `--`):
 memgate run --max-gb 12 --jobs 2 -- cargo build --release
 
-# What is running and waiting right now:
+# Watch what is running and waiting, with logs (q quits):
 memgate status
 ```
 
@@ -181,6 +181,18 @@ Waiting: the next job starts when a slot frees up (2 of 2 in use)
   #    PID  WAITED  FOLDER       COMMAND
   1  81377    8.1s  code/server  [exclusive] cargo bench
 ```
+
+In a terminal this updates every second until you press `q` (`-i SECS`
+changes the interval). Choose a job with the up and down arrows and press
+enter to follow its log next to its live memory use; the arrows then scroll,
+tab switches files if the job writes to several, and esc goes back. With
+`--once`, `--wide` or `--json`, or when the output is piped, `status` prints
+once and exits.
+
+memgate does not capture output, so the log is the file a job's output
+already goes to, as in `memgate -- cargo build > build.log 2>&1`. This works
+for jobs that are already running. A job that prints to a terminal or into a
+pipe (`| tail`) has no log to show, and the view says so.
 
 The memory line is green when a job can start, yellow when jobs have to
 wait for memory, and red under the floor. `FOLDER` is the end of the job's

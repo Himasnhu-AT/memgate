@@ -1414,3 +1414,94 @@ fn stopping_and_continuing_memgate_is_not_a_system_stall() {
     assert_eq!(code(&out), 0, "{}", stderr(&out));
     assert!(!stderr(&out).contains("stall"), "{}", stderr(&out));
 }
+
+#[test]
+fn status_is_live_in_a_terminal_and_shows_logs() {
+    use std::io::Read;
+    use std::os::fd::FromRawFd;
+    use std::os::unix::process::CommandExt;
+    use std::sync::{Arc, Mutex};
+
+    let env = Env::new();
+    let log = fs::File::create(env.path("job.log")).unwrap();
+    let script = "echo first-line; while [ ! -e stop ]; do sleep 0.05; done; echo last-line";
+    let job = env
+        .memgate()
+        .args(["run", "--", "sh", "-c", script])
+        .stdout(log.try_clone().unwrap())
+        .stderr(log)
+        .spawn()
+        .unwrap();
+    env.running(1);
+
+    let (mut master, mut slave) = (0, 0);
+    let mut size = libc::winsize {
+        ws_row: 24,
+        ws_col: 100,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: openpty fills in two descriptors that the Files below then own.
+    let (mut master, slave) = unsafe {
+        let none = std::ptr::null_mut();
+        let r = libc::openpty(&mut master, &mut slave, none, none.cast(), &mut size);
+        assert_eq!(r, 0, "{}", std::io::Error::last_os_error());
+        libc::fcntl(master, libc::F_SETFD, libc::FD_CLOEXEC);
+        (fs::File::from_raw_fd(master), fs::File::from_raw_fd(slave))
+    };
+    let mut cmd = env.memgate();
+    cmd.args(["status", "-i", "0.1"])
+        .env("TERM", "xterm")
+        .env("NO_COLOR", "1")
+        .stdin(slave.try_clone().unwrap())
+        .stdout(slave.try_clone().unwrap())
+        .stderr(slave);
+    // SAFETY: setsid and ioctl are async-signal-safe.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            if libc::ioctl(0, libc::TIOCSCTTY as _, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut live = cmd.spawn().unwrap();
+    drop(cmd); // closes our copies of the slave side
+
+    let screen = Arc::new(Mutex::new(Vec::new()));
+    let reader = {
+        let (mut from, screen) = (master.try_clone().unwrap(), screen.clone());
+        std::thread::spawn(move || {
+            let mut buf = [0; 4096];
+            while let Ok(n @ 1..) = from.read(&mut buf) {
+                screen.lock().unwrap().extend_from_slice(&buf[..n]);
+            }
+        })
+    };
+    let wait_for = |what: &str| {
+        let t0 = Instant::now();
+        loop {
+            let text = String::from_utf8_lossy(&screen.lock().unwrap()).into_owned();
+            if text.contains(what) {
+                return;
+            }
+            assert!(t0.elapsed() < TIMEOUT, "no {what:?} on screen: {text:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    wait_for("Slots   1 of ");
+    master.write_all(b"\r").unwrap();
+    wait_for("\nfirst-line");
+    fs::write(env.path("stop"), "").unwrap();
+    wait_for("\nlast-line");
+    wait_for("ended, peak");
+    master.write_all(b"\x1b").unwrap();
+    wait_for("No jobs running or waiting.");
+    master.write_all(b"q").unwrap();
+    wait_for("\x1b[?1049l");
+    assert_eq!(live.wait().unwrap().code(), Some(0));
+    drop(master);
+    reader.join().unwrap();
+    assert_eq!(code(&finish(job)), 0);
+}
