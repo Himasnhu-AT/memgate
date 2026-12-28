@@ -7,6 +7,7 @@ use serde_json::json;
 use crate::cli::{ConfigCmd, SettingsArgs};
 use crate::config::{self, FileConfig, Overrides, Source};
 use crate::ui::{self, Screen};
+use crate::units::short_size;
 
 pub fn main(cmd: ConfigCmd) -> i32 {
     match cmd {
@@ -109,6 +110,13 @@ fn show(args: &SettingsArgs, json: bool) -> i32 {
         if exists { "" } else { " (not found)" },
         scr.paint(ui::BOLD, "Profile    "),
         r.profile.as_deref().unwrap_or("(none)")
+    );
+    let s = &r.settings;
+    out += &format!(
+        "A job run like this is {}: it starts when {} is free and is killed at {}\n\n",
+        s.class,
+        short_size(s.start.max(s.floor).max(s.reserve)),
+        short_size(s.max)
     );
     let head = format!("{:<kw$}  {:<vw$}  FROM", "SETTING", "VALUE");
     out += &scr.paint(ui::DIM, &head);

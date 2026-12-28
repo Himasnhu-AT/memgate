@@ -4,10 +4,36 @@ All notable changes to this project are documented here. The format is
 based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the
 project follows [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.3.0] - 2026-12-28
+
+### Heavy and light jobs
+
+- Every job is light or heavy, and each class has its own queue: builds no
+  longer wait for a training run to end. Light is the default: killed at
+  4 GB, starts when 2 GB and the floor are free. Heavy jobs may use half of
+  the RAM and run one at a time (`--heavy-slots`, `heavy_slots`).
+- A job is heavy with `--heavy`, `--gpu`, `class = "heavy"` in a profile,
+  `MEMGATE_CLASS=heavy`, or a `--max-gb` over the light limit. `--light`
+  overrides that.
+- Light jobs leave the last free slot to a waiting heavy job, and stop
+  starting once it has waited 10 minutes for memory they use.
+- When memory runs low, light jobs are killed before heavy ones.
+- **Behavior changes:** a plain job over 4 GB is now killed (it was 9 GB on a
+  24 GB machine): use `--heavy`, or set `light_max_gb`. `max_gb`,
+  `start_gb` and `reserve_gb` at the top of the config file are now for
+  heavy jobs. The default for `slots` is 1 per 6 GB of RAM (was 12), at most
+  one per two CPUs.
+- Jobs started by 0.2 keep running and share the ledger. They follow their
+  old rules (one queue, their own `slots`) until they are done.
 
 ### Changed
 
+- The limits for build tools are no longer only for cargo: `--jobs` also sets
+  `CMAKE_BUILD_PARALLEL_LEVEL` and `GOMAXPROCS`, `--test-threads` also
+  `VITEST_MAX_WORKERS` and `PYTEST_XDIST_AUTO_NUM_WORKERS`.
+- Messages say what to do next: after a kill, while waiting (again every 5
+  minutes) and when a command is not found, which no longer waits in the
+  queue first.
 - `memgate status` is a table with column titles. It shows a memory bar,
   each job's folder, and what the next job in the queue is waiting for. On a
   terminal it uses color (unless `NO_COLOR` is set) and cuts commands to the
@@ -20,6 +46,7 @@ project follows [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- `memgate guide` prints the rules and this machine's limits for AI agents.
 - `memgate status` updates live in a terminal until you press `q`. Choose a
   job and press enter to follow the file its output goes to. `-i SECS` sets
   the interval; `--once` prints once, as do `--json`, `--wide` and piped

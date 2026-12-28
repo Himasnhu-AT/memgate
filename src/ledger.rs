@@ -30,6 +30,32 @@ pub enum State {
     Killing,
 }
 
+/// How much of the machine a job may use. Each class has its own queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Class {
+    /// Builds, tests, linters: a small memory cap, several at once.
+    Light,
+    /// Training runs, huge links: a large cap, `heavy_slots` at once.
+    Heavy,
+}
+
+impl fmt::Display for Class {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(match self {
+            Class::Light => "light",
+            Class::Heavy => "heavy",
+        })
+    }
+}
+
+/// An entry without a class (see `Entry::class_at`) is taken for heavy above this.
+const UNMARKED_LIGHT: u64 = 4 << 30;
+
+/// Once a heavy job has waited this long and only light jobs are in its way,
+/// no more of them start until it has.
+pub const HEAVY_PATIENCE_MS: u64 = 10 * 60 * 1000;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Entry {
     /// Ticket number; lower numbers were queued first.
@@ -68,6 +94,32 @@ pub struct Entry {
     /// ledger, so the owner writes it again on every poll.
     #[serde(default)]
     pub gpu: bool,
+    /// Missing in entries of older versions, and dropped by them like `gpu`.
+    #[serde(default)]
+    pub class: Option<Class>,
+}
+
+impl Entry {
+    /// The job's class. For an entry without one, a guess: from its memory
+    /// once it has run for a while, before that from what it reserved.
+    pub fn class_at(&self, now_ms: u64, ramp_ms: u64) -> Class {
+        if let Some(c) = self.class {
+            return c;
+        }
+        let settled = self
+            .started_ms
+            .is_some_and(|s| now_ms.saturating_sub(s) >= ramp_ms);
+        let size = if settled {
+            self.peak.max(self.rss)
+        } else {
+            self.reserve.max(self.peak)
+        };
+        if self.gpu || size > UNMARKED_LIGHT {
+            Class::Heavy
+        } else {
+            Class::Light
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -85,10 +137,13 @@ pub struct Ledger {
 
 impl Ledger {
     /// `slots` values used by other jobs that differ from `mine`, ascending.
+    /// Jobs of older versions, which have no class, are left out: they
+    /// disagree until they are done and nobody can change that.
     pub fn other_slots(&self, mine: usize, except: u64) -> Vec<usize> {
         let mut v: Vec<usize> = self
             .entries
             .iter()
+            .filter(|e| e.class.is_some())
             .filter(|e| e.id != except && e.slots != 0 && e.slots != mine)
             .map(|e| e.slots)
             .collect();
@@ -139,7 +194,11 @@ impl Ledger {
 }
 
 pub struct AdmitParams {
+    /// Jobs of both classes together.
     pub slots: usize,
+    /// Heavy jobs allowed at once, within `slots`. GPU jobs are heavy, so
+    /// a larger `gpu_slots` raises it.
+    pub heavy_slots: usize,
     /// Memory that must be free (after reservations) to start.
     pub need: u64,
     pub ramp_ms: u64,
@@ -155,12 +214,31 @@ pub enum Decision {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum WaitReason {
-    Queue { ahead: usize },
+    Queue {
+        ahead: usize,
+    },
     ExclusiveRunning,
-    NeedsExclusive { running: usize },
-    Slots { running: usize, slots: usize },
-    GpuSlots { running: usize, slots: usize },
-    Memory { available: u64, need: u64 },
+    NeedsExclusive {
+        running: usize,
+    },
+    Slots {
+        running: usize,
+        slots: usize,
+    },
+    GpuSlots {
+        running: usize,
+        slots: usize,
+    },
+    HeavySlots {
+        running: usize,
+        slots: usize,
+    },
+    /// A light job making room for a waiting heavy one.
+    HeavyNext,
+    Memory {
+        available: u64,
+        need: u64,
+    },
 }
 
 impl fmt::Display for WaitReason {
@@ -175,6 +253,10 @@ impl fmt::Display for WaitReason {
             WaitReason::GpuSlots { running, slots } => {
                 write!(f, "{running} of {slots} GPU slots busy")
             }
+            WaitReason::HeavySlots { running, slots } => {
+                write!(f, "{running} of {slots} heavy slots busy")
+            }
+            WaitReason::HeavyNext => write!(f, "a heavy job is next and needs the room"),
             WaitReason::Memory { available, need } => write!(
                 f,
                 "{} available after reservations, need {}",
@@ -194,17 +276,22 @@ pub fn outstanding(e: &Entry, now_ms: u64, ramp_ms: u64) -> u64 {
     }
 }
 
-/// Whether waiting entry `id` may start now. Only the head of the queue is
-/// ever admitted (fair FIFO): a job that needs more memory, the whole
-/// machine or the GPU lane is not overtaken by smaller jobs behind it.
+/// Whether waiting entry `id` may start now. Each class is a fair FIFO queue
+/// of its own, so light jobs may pass a heavy one that waits for its slot or
+/// for memory. Nothing passes an exclusive job, and where every slot may be
+/// heavy there is a single queue.
 pub fn admit(l: &Ledger, id: u64, available: u64, p: &AdmitParams, now_ms: u64) -> Decision {
     let Some(me) = l.get(id) else {
         return Decision::Wait(WaitReason::Queue { ahead: 0 });
     };
-    let ahead = l
-        .entries
+    let class = |e: &Entry| e.class_at(now_ms, p.ramp_ms);
+    let heavy_slots = p.heavy_slots.max(p.gpu_slots);
+    let two_queues = p.slots > heavy_slots;
+    let queue = l.queue();
+    let ahead = queue
         .iter()
-        .filter(|e| e.state == State::Waiting && e.id < id)
+        .filter(|e| e.id < id)
+        .filter(|e| !two_queues || me.exclusive || e.exclusive || class(e) == class(me))
         .count();
     if ahead > 0 {
         return Decision::Wait(WaitReason::Queue { ahead });
@@ -227,11 +314,30 @@ pub fn admit(l: &Ledger, id: u64, available: u64, p: &AdmitParams, now_ms: u64) 
             });
         }
     }
+    let heavy = running.iter().filter(|e| class(e) == Class::Heavy).count();
+    if two_queues && class(me) == Class::Heavy && heavy >= heavy_slots {
+        return Decision::Wait(WaitReason::HeavySlots {
+            running: heavy,
+            slots: heavy_slots,
+        });
+    }
     if running.len() >= p.slots {
         return Decision::Wait(WaitReason::Slots {
             running: running.len(),
             slots: p.slots,
         });
+    }
+    if two_queues && class(me) == Class::Light && heavy < heavy_slots {
+        if let Some(next) = queue.iter().find(|e| class(e) == Class::Heavy) {
+            // Leave it the last free slot. If it still waits after a long
+            // time, it needs the memory light jobs use: start no more of
+            // them. With nothing running, holding back would not help it.
+            let last_slot = running.len() + 1 >= p.slots;
+            let waited = now_ms.saturating_sub(next.queued_ms);
+            if last_slot || (waited >= HEAVY_PATIENCE_MS && !running.is_empty()) {
+                return Decision::Wait(WaitReason::HeavyNext);
+            }
+        }
     }
     let held: u64 = running
         .iter()
@@ -249,10 +355,11 @@ pub fn admit(l: &Ledger, id: u64, available: u64, p: &AdmitParams, now_ms: u64) 
 }
 
 /// The job to kill when the machine runs low: the most recently admitted
-/// running job, so the oldest work survives. `None` while a pressure kill is
+/// light job, or heavy job if there is no light one. A build is redone in
+/// minutes, a training run may have hours to lose. `None` while a pressure kill is
 /// already under way or finished less than `settle_ms` ago, so memory freed
 /// by one kill is seen before choosing another.
-pub fn pressure_victim(l: &Ledger, now_ms: u64, settle_ms: u64) -> Option<u64> {
+pub fn pressure_victim(l: &Ledger, now_ms: u64, settle_ms: u64, ramp_ms: u64) -> Option<u64> {
     if l.entries
         .iter()
         .any(|e| e.state == State::Killing || e.kill_request.is_some())
@@ -265,7 +372,10 @@ pub fn pressure_victim(l: &Ledger, now_ms: u64, settle_ms: u64) -> Option<u64> {
     l.entries
         .iter()
         .filter(|e| e.state == State::Running)
-        .max_by_key(|e| (e.started_ms.unwrap_or(0), e.id))
+        .max_by_key(|e| {
+            let light = e.class_at(now_ms, ramp_ms) == Class::Light;
+            (light, e.started_ms.unwrap_or(0), e.id)
+        })
         .map(|e| e.id)
 }
 
@@ -433,6 +543,7 @@ mod tests {
             kill_request: None,
             slots: 2,
             gpu: false,
+            class: None,
         }
     }
 
@@ -453,6 +564,7 @@ mod tests {
 
     const P: AdmitParams = AdmitParams {
         slots: 2,
+        heavy_slots: 1,
         need: GIB,
         ramp_ms: 60_000,
         gpu_slots: 1,
@@ -511,6 +623,7 @@ mod tests {
         let old = r#"{"id":4,"owner_pid":1,"owner_start":2,"state":"running","command":"x","queued_ms":0}"#;
         let e: Entry = serde_json::from_str(old).unwrap();
         assert!(!e.gpu);
+        assert_eq!(e.class, None);
         // And a new entry's extra field is ignored by a reader that lacks it
         // (serde's default for unknown fields), so both versions can share the file.
         let json = serde_json::to_string(&gpu_entry(5, State::Running)).unwrap();
@@ -619,29 +732,136 @@ mod tests {
         ]);
         l.get_mut(1).unwrap().started_ms = Some(500);
         l.get_mut(2).unwrap().started_ms = Some(100);
-        assert_eq!(pressure_victim(&l, 10_000, 3_000), Some(1), "admitted last");
+        assert_eq!(
+            pressure_victim(&l, 10_000, 3_000, 60_000),
+            Some(1),
+            "admitted last"
+        );
 
         l.get_mut(1).unwrap().kill_request = Some("low".into());
         assert_eq!(
-            pressure_victim(&l, 10_000, 3_000),
+            pressure_victim(&l, 10_000, 3_000, 60_000),
             None,
             "a kill is pending"
         );
         l.get_mut(1).unwrap().kill_request = None;
         l.get_mut(1).unwrap().state = State::Killing;
         assert_eq!(
-            pressure_victim(&l, 10_000, 3_000),
+            pressure_victim(&l, 10_000, 3_000, 60_000),
             None,
             "a kill is under way"
         );
 
         l.entries.retain(|e| e.id != 1);
         l.last_pressure_kill_ms = 9_000;
-        assert_eq!(pressure_victim(&l, 10_000, 3_000), None, "settling");
-        assert_eq!(pressure_victim(&l, 12_000, 3_000), Some(2));
+        assert_eq!(pressure_victim(&l, 10_000, 3_000, 60_000), None, "settling");
+        assert_eq!(pressure_victim(&l, 12_000, 3_000, 60_000), Some(2));
 
         let only_waiting = ledger(vec![entry(3, State::Waiting)]);
-        assert_eq!(pressure_victim(&only_waiting, 10_000, 0), None);
+        assert_eq!(pressure_victim(&only_waiting, 10_000, 0, 60_000), None);
+    }
+
+    fn of(class: Class, id: u64, state: State) -> Entry {
+        Entry {
+            class: Some(class),
+            ..entry(id, state)
+        }
+    }
+
+    #[test]
+    fn light_jobs_pass_a_waiting_heavy_one() {
+        use Class::{Heavy, Light};
+        let p = AdmitParams { slots: 4, ..P };
+        let l = ledger(vec![
+            of(Heavy, 1, State::Running),
+            of(Heavy, 2, State::Waiting),
+            of(Light, 3, State::Waiting),
+            of(Light, 4, State::Waiting),
+        ]);
+        let slots = |running, slots| Decision::Wait(WaitReason::HeavySlots { running, slots });
+        assert_eq!(admit(&l, 2, 8 * GIB, &p, 0), slots(1, 1));
+        assert_eq!(admit(&l, 3, 8 * GIB, &p, 0), Decision::Admit);
+        assert_eq!(
+            admit(&l, 4, 8 * GIB, &p, 0),
+            Decision::Wait(WaitReason::Queue { ahead: 1 }),
+            "FIFO among light jobs"
+        );
+        let two = AdmitParams {
+            heavy_slots: 2,
+            ..p
+        };
+        assert_eq!(admit(&l, 2, 8 * GIB, &two, 0), Decision::Admit);
+
+        // An exclusive job is passed by nobody.
+        let mut l = l;
+        l.get_mut(2).unwrap().exclusive = true;
+        assert!(matches!(
+            admit(&l, 3, 8 * GIB, &p, 0),
+            Decision::Wait(WaitReason::Queue { ahead: 1 })
+        ));
+        // With one slot there is one queue.
+        l.get_mut(2).unwrap().exclusive = false;
+        l.entries.remove(0);
+        let one = AdmitParams { slots: 1, ..P };
+        assert_eq!(
+            admit(&l, 3, 8 * GIB, &one, 0),
+            Decision::Wait(WaitReason::Queue { ahead: 1 })
+        );
+    }
+
+    #[test]
+    fn light_jobs_make_room_for_a_heavy_one() {
+        use Class::{Heavy, Light};
+        let p = AdmitParams { slots: 3, ..P };
+        let mut l = ledger(vec![
+            of(Light, 1, State::Running),
+            of(Heavy, 2, State::Waiting),
+            of(Light, 3, State::Waiting),
+        ]);
+        assert_eq!(admit(&l, 3, 8 * GIB, &p, 0), Decision::Admit);
+        // It has waited long, so it must be short of memory.
+        let late = HEAVY_PATIENCE_MS + 2;
+        let next = Decision::Wait(WaitReason::HeavyNext);
+        assert_eq!(admit(&l, 3, 8 * GIB, &p, late), next);
+        assert_eq!(admit(&l, 2, 8 * GIB, &p, late), Decision::Admit);
+        // With nothing running, holding light jobs back would free nothing.
+        l.get_mut(1).unwrap().state = State::Waiting;
+        assert_eq!(admit(&l, 1, 8 * GIB, &p, late), Decision::Admit);
+        // The last free slot is kept for it right away.
+        l.get_mut(1).unwrap().state = State::Running;
+        let two = AdmitParams { slots: 2, ..P };
+        assert_eq!(admit(&l, 3, 8 * GIB, &two, 0), next);
+        assert_eq!(admit(&l, 2, 8 * GIB, &two, 0), Decision::Admit);
+    }
+
+    #[test]
+    fn entries_without_a_class_are_guessed() {
+        let mut e = entry(1, State::Waiting);
+        let ramp = 60_000;
+        assert_eq!(e.class_at(0, ramp), Class::Light);
+        e.reserve = 6 * GIB;
+        assert_eq!(e.class_at(0, ramp), Class::Heavy);
+        e.state = State::Running;
+        e.started_ms = Some(0);
+        e.peak = GIB;
+        assert_eq!(e.class_at(ramp - 1, ramp), Class::Heavy, "may still grow");
+        assert_eq!(e.class_at(ramp, ramp), Class::Light, "stayed small");
+        e.peak = 9 * GIB;
+        assert_eq!(e.class_at(ramp, ramp), Class::Heavy);
+        e.class = Some(Class::Light);
+        assert_eq!(e.class_at(ramp, ramp), Class::Light);
+    }
+
+    #[test]
+    fn pressure_kills_light_jobs_before_heavy_ones() {
+        let mut l = ledger(vec![
+            of(Class::Light, 1, State::Running),
+            of(Class::Light, 2, State::Running),
+            of(Class::Heavy, 3, State::Running),
+        ]);
+        assert_eq!(pressure_victim(&l, 10_000, 0, 0), Some(2));
+        l.entries.retain(|e| e.id == 3);
+        assert_eq!(pressure_victim(&l, 10_000, 0, 0), Some(3));
     }
 
     #[test]
@@ -651,12 +871,17 @@ mod tests {
             entry(2, State::Waiting),
             entry(3, State::Waiting),
         ]);
+        for e in &mut l.entries {
+            e.class = Some(Class::Light);
+        }
         l.get_mut(2).unwrap().slots = 4;
         l.get_mut(3).unwrap().slots = 0;
         assert_eq!(l.other_slots(2, 3), vec![4]);
         assert_eq!(l.other_slots(4, 2), vec![2]);
         assert_eq!(l.other_slots(2, 2), Vec::<usize>::new());
         assert_eq!(l.other_slots(3, 99), vec![2, 4]);
+        l.get_mut(2).unwrap().class = None;
+        assert_eq!(l.other_slots(3, 99), vec![2], "older versions don't count");
     }
 
     #[test]

@@ -9,6 +9,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use crate::ledger::Class;
 use crate::units::{fmt_size, parse_count, parse_secs, parse_size, GIB};
 
 /// Values given on the command line. `None` means "not given".
@@ -33,10 +34,28 @@ pub struct Overrides {
     pub gpu_leak_count: Option<usize>,
     pub gpu_growth: Option<u64>,
     pub gpu_growth_secs: Option<f64>,
+    pub class: Option<Class>,
+    pub heavy_slots: Option<usize>,
 }
 
+/// The memory limits of one class of jobs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    pub max: u64,
+    pub start: u64,
+    pub reserve: u64,
+}
+
+/// Settings for one job: `max`, `start`, `reserve` and `jobs` are those of its class.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Settings {
+    pub class: Class,
+    /// Why the job is heavy, to finish "heavy because ..."; empty for a light job.
+    pub class_why: String,
+    pub light: Limits,
+    pub heavy: Limits,
+    /// Heavy jobs allowed at once, machine-wide, within `slots`.
+    pub heavy_slots: usize,
     /// Kill a job whose process tree RSS passes this.
     pub max: u64,
     /// Kill the newest job when available memory drops under this.
@@ -56,7 +75,7 @@ pub struct Settings {
     pub settle: Duration,
     pub jobs: usize,
     pub test_threads: usize,
-    /// Set the cargo environment defaults for jobs.
+    /// Set the environment defaults for build tools and test runners.
     pub env_defaults: bool,
     /// Re-queues after a machine-pressure kill.
     pub retry: u32,
@@ -92,35 +111,48 @@ pub struct Machine {
 /// description used by `memgate config init`.
 pub const KEYS: &[(&str, &str)] = &[
     (
-        "max_gb",
-        "Kill a job when its process tree's RSS passes this.",
+        "class",
+        "light, heavy or auto: heavy with --gpu or a --max-gb over light_max_gb, else light.",
     ),
     (
+        "light_max_gb",
+        "Kill a light job when its memory passes this (--max-gb sets it for one job).",
+    ),
+    (
+        "light_reserve_gb",
+        "Memory to expect of a new light job; it starts when this and floor_gb are free.",
+    ),
+    ("max_gb", "Kill a heavy job when its memory passes this."),
+    (
         "floor_gb",
-        "When available memory drops under this, kill the newest job.",
+        "When available memory drops under this, kill the newest job, light ones first.",
     ),
     (
         "start_gb",
-        "Start a job only when this much memory is available.",
+        "Start a heavy job only when this much memory is available.",
     ),
     (
         "reserve_gb",
-        "Memory a new job claims while ramping up (defaults to start_gb).",
+        "Memory a new heavy job claims while ramping up (defaults to start_gb).",
     ),
-    ("slots", "Guarded jobs allowed at once, machine-wide."),
+    ("slots", "Jobs allowed at once, machine-wide."),
+    ("heavy_slots", "Of those, heavy jobs allowed at once."),
     ("ramp_secs", "Seconds a new job's reservation counts."),
     (
         "grace_secs",
         "Seconds between SIGTERM and SIGKILL when stopping a job.",
     ),
-    ("jobs", "CARGO_BUILD_JOBS for jobs, when not already set."),
+    (
+        "jobs",
+        "CARGO_BUILD_JOBS, CMAKE_BUILD_PARALLEL_LEVEL and GOMAXPROCS, when not already set.",
+    ),
     (
         "test_threads",
-        "RUST_TEST_THREADS and NEXTEST_TEST_THREADS, when not already set.",
+        "Threads for cargo test, nextest, vitest and pytest -n auto, when not already set.",
     ),
     (
         "env",
-        "Set CARGO_BUILD_JOBS, *_TEST_THREADS and CARGO_INCREMENTAL=0 when unset.",
+        "Set the variables of jobs and test_threads, and CARGO_INCREMENTAL=0, when unset.",
     ),
     (
         "retry",
@@ -161,24 +193,43 @@ pub const KEYS: &[(&str, &str)] = &[
 ];
 
 impl Settings {
-    /// Defaults scaled to the machine. On a 24 GB Mac with 8+ cores this gives
-    /// max 9 GB, floor 2.4 GB, start 6 GB, 2 slots, 6 build jobs, 4 test threads.
+    /// Defaults for a light job, scaled to the machine. On a 24 GB Mac with 8+
+    /// cores: 4 slots, 1 of them heavy; light jobs start at 4.4 GB, are killed
+    /// at 4 GB and get 4 build jobs; heavy ones 6 GB, 12 GB and 6.
     pub fn defaults(m: Machine) -> Settings {
         let t = m.total as f64;
         let gb = t / GIB as f64;
         let cpus = m.cpus.max(1);
         let start = (t * 0.25) as u64;
-        Settings {
-            max: (t * 0.375) as u64,
-            floor: ((t * 0.10).round() as u64).max(GIB.min(m.total / 4)),
+        let heavy = Limits {
+            max: m.total / 2,
             start,
             reserve: start,
-            slots: ((gb / 12.0) as usize).max(1),
+        };
+        let floor = ((t * 0.10).round() as u64).max(GIB.min(m.total / 4));
+        let reserve = (2 * GIB).min(m.total / 12);
+        let light = Limits {
+            max: (4 * GIB).min(heavy.max),
+            start: floor + reserve,
+            reserve,
+        };
+        Settings {
+            class: Class::Light,
+            class_why: String::new(),
+            light,
+            heavy,
+            heavy_slots: 1,
+            max: light.max,
+            floor,
+            start: light.start,
+            reserve: light.reserve,
+            // Each job may use several cores.
+            slots: ((gb / 6.0) as usize).clamp(1, (cpus / 2).max(1)),
             ramp: Duration::from_secs(60),
             grace: Duration::from_secs(5),
             poll: Duration::from_secs(1),
             settle: Duration::from_secs(3),
-            jobs: ((gb / 4.0) as usize).clamp(1, cpus),
+            jobs: default_jobs(m, Class::Light),
             test_threads: ((gb / 6.0) as usize).clamp(1, cpus),
             env_defaults: true,
             retry: 0,
@@ -194,6 +245,16 @@ impl Settings {
             test_threads_forced: false,
         }
     }
+}
+
+/// Compiler processes for one job: fewer for a light one, which has company.
+fn default_jobs(m: Machine, class: Class) -> usize {
+    let gb = m.total as f64 / GIB as f64;
+    let each = match class {
+        Class::Light => 6.0,
+        Class::Heavy => 4.0,
+    };
+    ((gb / each) as usize).clamp(1, m.cpus.max(1))
 }
 
 /// Where a setting's value came from.
@@ -254,6 +315,16 @@ pub fn parse_bool(s: &str) -> Result<bool, String> {
         "1" | "true" | "yes" | "on" => Ok(true),
         "0" | "false" | "no" | "off" => Ok(false),
         _ => Err(format!("`{s}` is not true or false")),
+    }
+}
+
+/// `light`, `heavy`, or `auto` for `None`.
+fn parse_class(s: &str) -> Result<Option<Class>, String> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "light" => Ok(Some(Class::Light)),
+        "heavy" => Ok(Some(Class::Heavy)),
+        "auto" => Ok(None),
+        _ => Err(format!("`{s}` is not light, heavy or auto")),
     }
 }
 
@@ -374,6 +445,19 @@ impl Sources<'_> {
         self.seen.push((key, show(&value), source));
         Ok(value)
     }
+
+    fn source(&self, key: &str) -> Option<&Source> {
+        self.seen.iter().find(|(k, ..)| *k == key).map(|s| &s.2)
+    }
+
+    /// Whether `key` was set for this job (by a flag, the environment or a
+    /// profile) and not for every job.
+    fn chosen(&self, key: &str) -> bool {
+        matches!(
+            self.source(key),
+            Some(Source::Flag | Source::Env(_) | Source::Profile(_))
+        )
+    }
 }
 
 fn size(b: &u64) -> String {
@@ -445,12 +529,82 @@ pub fn resolve(
         file: &file.base,
         seen: Vec::new(),
     };
-    let max = src.pick("max_gb", o.max, d.max, parse_size, size)?;
+    let class = src.pick(
+        "class",
+        o.class.map(Some),
+        None,
+        parse_class,
+        |c: &Option<Class>| c.map_or("auto".into(), |c| c.to_string()),
+    )?;
+    let max = src.pick("max_gb", o.max, d.heavy.max, parse_size, size)?;
     let floor = src.pick("floor_gb", o.floor, d.floor, parse_size, size)?;
-    let start = src.pick("start_gb", o.start, d.start, parse_size, size)?;
+    let start = src.pick("start_gb", o.start, d.heavy.start, parse_size, size)?;
     // A job claims what it asked to have free unless told otherwise.
     let reserve = src.pick("reserve_gb", o.reserve, start, parse_size, size)?;
+    let heavy = Limits {
+        max,
+        start,
+        reserve,
+    };
     let slots = src.pick("slots", o.slots, d.slots, parse_count, plain)?;
+    let heavy_slots = src.pick(
+        "heavy_slots",
+        o.heavy_slots,
+        d.heavy_slots,
+        parse_count,
+        plain,
+    )?;
+    let light_max = src.pick("light_max_gb", None, d.light.max.min(max), parse_size, size)?;
+    let light_reserve = src.pick("light_reserve_gb", None, d.light.reserve, parse_size, size)?;
+    let light = Limits {
+        max: light_max,
+        start: floor.saturating_add(light_reserve),
+        reserve: light_reserve,
+    };
+    let gpu = src.pick("gpu", o.gpu, false, parse_bool, plain)?;
+    let (class, class_why) = match class {
+        Some(Class::Heavy) => {
+            let why = match src.source("class") {
+                Some(Source::Flag) => "of --heavy".to_string(),
+                Some(s) => format!("of `class = heavy` ({s})"),
+                None => String::new(),
+            };
+            (Class::Heavy, why)
+        }
+        Some(Class::Light) => (Class::Light, String::new()),
+        None if gpu => (Class::Heavy, "it uses the GPU".to_string()),
+        None if src.chosen("max_gb") && max > light_max => (
+            Class::Heavy,
+            format!(
+                "its max_gb of {} is over the light limit of {}",
+                fmt_size(max),
+                fmt_size(light_max)
+            ),
+        ),
+        None => (Class::Light, String::new()),
+    };
+    // A light job has the light limits, except those chosen for this job.
+    let mine = match class {
+        Class::Heavy => heavy,
+        Class::Light => {
+            let reserve = if src.chosen("reserve_gb") {
+                reserve
+            } else if src.chosen("start_gb") {
+                light_reserve.min(start)
+            } else {
+                light_reserve
+            };
+            Limits {
+                max: if src.chosen("max_gb") { max } else { light_max },
+                start: if src.chosen("start_gb") {
+                    start
+                } else {
+                    floor.saturating_add(reserve)
+                },
+                reserve,
+            }
+        }
+    };
     let ramp = src.pick(
         "ramp_secs",
         o.ramp_secs,
@@ -465,7 +619,7 @@ pub fn resolve(
         parse_secs,
         secs_shown,
     )?;
-    let jobs = src.pick("jobs", o.jobs, d.jobs, parse_count, plain)?;
+    let jobs = src.pick("jobs", o.jobs, default_jobs(m, class), parse_count, plain)?;
     let test_threads = src.pick(
         "test_threads",
         o.test_threads,
@@ -475,7 +629,6 @@ pub fn resolve(
     )?;
     let env_defaults = src.pick("env", o.env, true, parse_bool, plain)?;
     let retry = src.pick("retry", o.retry, 0, parse_retry, plain)?;
-    let gpu = src.pick("gpu", o.gpu, false, parse_bool, plain)?;
     let gpu_slots = src.pick("gpu_slots", o.gpu_slots, d.gpu_slots, parse_count, plain)?;
     let max_secs = src.pick("max_secs", o.max_secs, 0.0, parse_secs, secs_or_none)?;
     let hang_gate = src.pick("hang_gate", o.hang_gate, d.hang_gate, parse_bool, plain)?;
@@ -526,10 +679,15 @@ pub fn resolve(
     };
     Ok(Resolved {
         settings: Settings {
-            max,
+            class,
+            class_why,
+            light,
+            heavy,
+            heavy_slots,
+            max: mine.max,
             floor,
-            start,
-            reserve,
+            start: mine.start,
+            reserve: mine.reserve,
             slots,
             ramp: Duration::from_secs_f64(ramp),
             grace: Duration::from_secs_f64(grace),
@@ -637,10 +795,14 @@ pub fn load(o: &Overrides, profile: Option<&str>) -> Result<Resolved, String> {
     })
 }
 
-/// Environment for cargo and test runners. `--jobs` / `--test-threads` given
-/// on the command line override inherited variables; values from the config
-/// file, a profile or the defaults only fill in variables that are unset.
-pub fn cargo_env(is_set: &dyn Fn(&str) -> bool, s: &Settings) -> Vec<(String, String)> {
+/// Environment that keeps build tools and test runners from starting one
+/// process per core. `--jobs` / `--test-threads` given on the command line
+/// override inherited variables; values from the config file, a profile or
+/// the defaults only fill in variables that are unset.
+///
+/// make is left alone: it is serial unless told otherwise, and MAKEFLAGS
+/// would run makefiles in parallel that cannot take it.
+pub fn tool_env(is_set: &dyn Fn(&str) -> bool, s: &Settings) -> Vec<(String, String)> {
     let mut out = Vec::new();
     if !s.env_defaults {
         return out;
@@ -650,11 +812,22 @@ pub fn cargo_env(is_set: &dyn Fn(&str) -> bool, s: &Settings) -> Vec<(String, St
             out.push((key.to_string(), value));
         }
     };
-    put("CARGO_BUILD_JOBS", s.jobs.to_string(), s.jobs_forced);
-    let tt = s.test_threads.to_string();
-    put("RUST_TEST_THREADS", tt.clone(), s.test_threads_forced);
+    for key in [
+        "CARGO_BUILD_JOBS",
+        "CMAKE_BUILD_PARALLEL_LEVEL",
+        "GOMAXPROCS",
+    ] {
+        put(key, s.jobs.to_string(), s.jobs_forced);
+    }
     // nextest ignores RUST_TEST_THREADS (its default is one thread per core).
-    put("NEXTEST_TEST_THREADS", tt, s.test_threads_forced);
+    for key in [
+        "RUST_TEST_THREADS",
+        "NEXTEST_TEST_THREADS",
+        "VITEST_MAX_WORKERS",
+        "PYTEST_XDIST_AUTO_NUM_WORKERS",
+    ] {
+        put(key, s.test_threads.to_string(), s.test_threads_forced);
+    }
     // Incremental artifacts cost memory and disk and rarely help a guarded build.
     put("CARGO_INCREMENTAL", "0".to_string(), false);
     out
@@ -670,11 +843,15 @@ fn gb_value(bytes: u64) -> String {
 pub fn default_file(m: Machine) -> String {
     let d = Settings::defaults(m);
     let values: BTreeMap<&str, String> = [
-        ("max_gb", gb_value(d.max)),
+        ("class", "\"auto\"".to_string()),
+        ("light_max_gb", gb_value(d.light.max)),
+        ("light_reserve_gb", gb_value(d.light.reserve)),
+        ("max_gb", gb_value(d.heavy.max)),
         ("floor_gb", gb_value(d.floor)),
-        ("start_gb", gb_value(d.start)),
-        ("reserve_gb", gb_value(d.reserve)),
+        ("start_gb", gb_value(d.heavy.start)),
+        ("reserve_gb", gb_value(d.heavy.reserve)),
         ("slots", d.slots.to_string()),
+        ("heavy_slots", d.heavy_slots.to_string()),
         ("ramp_secs", d.ramp.as_secs().to_string()),
         ("grace_secs", d.grace.as_secs().to_string()),
         ("jobs", d.jobs.to_string()),
@@ -711,7 +888,7 @@ pub fn default_file(m: Machine) -> String {
          # `memgate run --profile release -- cargo build --release` or MEMGATE_PROFILE.\n\
          #\n\
          # [profile.release]\n\
-         # max_gb = 12\n\
+         # class = \"heavy\"\n\
          # jobs = 2\n",
     );
     out
@@ -737,12 +914,20 @@ mod tests {
     #[test]
     fn defaults_scale_with_ram() {
         let d = Settings::defaults(MAC24);
-        assert_eq!(d.max, 9 * GIB);
-        assert_eq!(d.start, 6 * GIB);
-        assert_eq!(d.reserve, 6 * GIB);
+        assert_eq!(d.class, Class::Light);
+        assert_eq!((d.max, d.reserve), (4 * GIB, 2 * GIB));
+        assert_eq!(d.start, d.floor + 2 * GIB);
+        assert_eq!(
+            d.heavy,
+            Limits {
+                max: 12 * GIB,
+                start: 6 * GIB,
+                reserve: 6 * GIB
+            }
+        );
         assert!(d.floor > 2 * GIB && d.floor < 3 * GIB);
-        assert_eq!(d.slots, 2);
-        assert_eq!(d.jobs, 6);
+        assert_eq!((d.slots, d.heavy_slots), (4, 1));
+        assert_eq!(d.jobs, 4);
         assert_eq!(d.test_threads, 4);
         assert!(d.env_defaults);
 
@@ -751,14 +936,15 @@ mod tests {
             cpus: 4,
         });
         assert_eq!(small.slots, 1);
-        assert_eq!(small.jobs, 2);
+        assert_eq!(small.jobs, 1);
+        assert_eq!(small.max, 4 * GIB);
         assert_eq!(small.floor, GIB);
 
         let big = Settings::defaults(Machine {
             total: 128 * GIB,
             cpus: 16,
         });
-        assert_eq!(big.slots, 10);
+        assert_eq!(big.slots, 8, "two cores each");
         assert_eq!(big.jobs, 16, "capped at the CPU count");
     }
 
@@ -804,7 +990,8 @@ mod tests {
         assert_eq!(r.settings.max, 12 * GIB, "profile beats file");
 
         let r = resolve(&Overrides::default(), &no_env, &f, None, MAC24).unwrap();
-        assert_eq!(r.settings.max, 5 * GIB, "file beats default");
+        assert_eq!(r.settings.heavy.max, 5 * GIB, "file beats default");
+        assert_eq!(r.settings.max, 4 * GIB, "it is for heavy jobs");
         assert_eq!(r.settings.jobs, 4);
     }
 
@@ -1011,6 +1198,66 @@ mod tests {
     }
 
     #[test]
+    fn jobs_are_light_unless_something_says_heavy() {
+        let load = |o: Overrides, f: &str, profile| {
+            resolve(&o, &no_env, &file(f), profile, MAC24)
+                .unwrap()
+                .settings
+        };
+        let max = |gb| Overrides {
+            max: Some(gb * GIB),
+            ..Default::default()
+        };
+        let class = |c| Overrides {
+            class: Some(c),
+            ..Default::default()
+        };
+        let plain = load(Overrides::default(), "", None);
+        assert_eq!((plain.class, plain.max), (Class::Light, 4 * GIB));
+
+        let s = load(class(Class::Heavy), "", None);
+        assert_eq!((s.max, s.start, s.jobs), (12 * GIB, 6 * GIB, 6));
+        assert_eq!(s.class_why, "of --heavy");
+        let s = load(max(16), "", None);
+        assert_eq!((s.class, s.max), (Class::Heavy, 16 * GIB));
+        assert!(s.class_why.contains("16.00 GB is over"), "{}", s.class_why);
+        let s = load(max(3), "", None);
+        assert_eq!((s.class, s.max), (Class::Light, 3 * GIB));
+        let mut o = max(6);
+        o.class = Some(Class::Light);
+        let s = load(o, "", None);
+        assert_eq!(
+            (s.class, s.max, s.reserve),
+            (Class::Light, 6 * GIB, 2 * GIB)
+        );
+        let o = Overrides {
+            gpu: Some(true),
+            ..Default::default()
+        };
+        assert_eq!(load(o, "", None).class, Class::Heavy);
+
+        // For every job in the file: no reason to call this one heavy.
+        let s = load(Overrides::default(), "max_gb = 9\nlight_max_gb = 5", None);
+        assert_eq!(
+            (s.class, s.max, s.heavy.max),
+            (Class::Light, 5 * GIB, 9 * GIB)
+        );
+        let f = "[profile.train]\nclass = \"heavy\"\n[profile.lto]\nmax_gb = 12\n";
+        assert_eq!(
+            load(Overrides::default(), f, Some("train")).class,
+            Class::Heavy
+        );
+        assert_eq!(
+            load(Overrides::default(), f, Some("lto")).class,
+            Class::Heavy
+        );
+
+        let bad = file("class = \"big\"");
+        let err = resolve(&Overrides::default(), &no_env, &bad, None, MAC24).unwrap_err();
+        assert_eq!(err, "`class`: `big` is not light, heavy or auto");
+    }
+
+    #[test]
     fn hidden_timing_knobs() {
         let env = |k: &str| (k == "MEMGATE_POLL_MS").then(|| "50".to_string());
         let r = resolve(
@@ -1047,8 +1294,9 @@ mod tests {
             .join("\n");
         let f = parse_file(&uncommented).unwrap();
         assert_eq!(f.base.len(), KEYS.len());
-        assert_eq!(f.base["max_gb"], "9");
-        assert_eq!(f.profiles["release"]["max_gb"], "12");
+        assert_eq!(f.base["max_gb"], "12");
+        assert_eq!(f.base["light_max_gb"], "4");
+        assert_eq!(f.profiles["release"]["class"], "heavy");
         let r = resolve(&Overrides::default(), &no_env, &f, None, MAC24).unwrap();
         assert_eq!(
             r.settings,
@@ -1065,17 +1313,18 @@ mod tests {
     }
 
     #[test]
-    fn cargo_env_respects_existing_values() {
+    fn tool_env_respects_existing_values() {
         let s = Settings::defaults(MAC24);
-        let none_set = cargo_env(&|_| false, &s);
-        assert!(none_set.contains(&("CARGO_BUILD_JOBS".into(), "6".into())));
+        let none_set = tool_env(&|_| false, &s);
+        assert!(none_set.contains(&("CARGO_BUILD_JOBS".into(), "4".into())));
         assert!(none_set.contains(&("NEXTEST_TEST_THREADS".into(), "4".into())));
         assert!(none_set.contains(&("CARGO_INCREMENTAL".into(), "0".into())));
 
-        assert!(cargo_env(&|_| true, &s).is_empty());
-        let only_jobs_set = cargo_env(&|k| k == "CARGO_BUILD_JOBS", &s);
+        assert!(tool_env(&|_| true, &s).is_empty());
+        let only_jobs_set = tool_env(&|k| k == "CARGO_BUILD_JOBS", &s);
         assert!(!only_jobs_set.iter().any(|(k, _)| k == "CARGO_BUILD_JOBS"));
-        assert_eq!(only_jobs_set.len(), 3);
+        assert_eq!(only_jobs_set.len(), 7);
+        assert!(!none_set.iter().any(|(k, _)| k == "MAKEFLAGS"));
 
         // A command-line flag wins over an inherited value.
         let forced = Settings {
@@ -1083,8 +1332,17 @@ mod tests {
             jobs_forced: true,
             ..s.clone()
         };
-        let v = cargo_env(&|_| true, &forced);
-        assert_eq!(v, vec![("CARGO_BUILD_JOBS".to_string(), "2".to_string())]);
+        let v = tool_env(&|_| true, &forced);
+        let keys: Vec<&str> = v.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(
+            keys,
+            [
+                "CARGO_BUILD_JOBS",
+                "CMAKE_BUILD_PARALLEL_LEVEL",
+                "GOMAXPROCS"
+            ]
+        );
+        assert!(v.iter().all(|(_, n)| n == "2"));
         // A config value does not.
         let r = resolve(
             &Overrides::default(),
@@ -1094,7 +1352,7 @@ mod tests {
             MAC24,
         )
         .unwrap();
-        assert!(cargo_env(&|_| true, &r.settings).is_empty());
+        assert!(tool_env(&|_| true, &r.settings).is_empty());
         let r = resolve(
             &Overrides {
                 jobs: Some(3),
@@ -1112,6 +1370,6 @@ mod tests {
             env_defaults: false,
             ..s
         };
-        assert!(cargo_env(&|_| false, &off).is_empty());
+        assert!(tool_env(&|_| false, &off).is_empty());
     }
 }
