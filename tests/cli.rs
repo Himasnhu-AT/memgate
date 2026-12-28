@@ -1450,7 +1450,13 @@ fn status_is_live_in_a_terminal_and_shows_logs() {
     // SAFETY: openpty fills in two descriptors that the Files below then own.
     let (mut master, slave) = unsafe {
         let none = std::ptr::null_mut();
-        let r = libc::openpty(&mut master, &mut slave, none, none.cast(), &mut size);
+        let r = libc::openpty(
+            &mut master,
+            &mut slave,
+            none,
+            none.cast(),
+            std::ptr::from_mut(&mut size),
+        );
         assert_eq!(r, 0, "{}", std::io::Error::last_os_error());
         libc::fcntl(master, libc::F_SETFD, libc::FD_CLOEXEC);
         (fs::File::from_raw_fd(master), fs::File::from_raw_fd(slave))

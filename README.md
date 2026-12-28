@@ -286,7 +286,7 @@ or bar. `NO_COLOR` turns colors off.
 | `--floor-gb SIZE` | `MEMGATE_FLOOR_GB` | `floor_gb` | 1/10 of RAM, at least 1 GB |
 | `--start-gb SIZE` | `MEMGATE_START_GB` | `start_gb` (heavy) | 1/4 of RAM |
 | `--reserve-gb SIZE` | `MEMGATE_RESERVE_GB` | `reserve_gb` (heavy) | same as start |
-| `--slots N` | `MEMGATE_SLOTS` | `slots` | 1 per 6 GB of RAM, at most 1 per 2 CPUs |
+| `--slots N` | `MEMGATE_SLOTS` | `slots` | 1 per 6 GB of RAM, at most 1 per 2 CPUs (2 on small ones) |
 | `--heavy-slots N` | `MEMGATE_HEAVY_SLOTS` | `heavy_slots` | 1 |
 | `--retry N` | `MEMGATE_RETRY` | `retry` | 0 |
 | `--jobs N` | `MEMGATE_JOBS` | `jobs` | 1 per 6 GB of RAM (heavy: 4 GB), at most the CPU count |

@@ -224,7 +224,7 @@ impl Settings {
             start: light.start,
             reserve: light.reserve,
             // Each job may use several cores.
-            slots: ((gb / 6.0) as usize).clamp(1, (cpus / 2).max(1)),
+            slots: ((gb / 6.0) as usize).clamp(1, (cpus / 2).max(2)),
             ramp: Duration::from_secs(60),
             grace: Duration::from_secs(5),
             poll: Duration::from_secs(1),
@@ -1195,6 +1195,19 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("gpu_leak_count"), "{err}");
+    }
+
+    #[test]
+    fn few_cpus_still_leave_a_slot_for_light_jobs() {
+        let slots = |gb, cpus| {
+            Settings::defaults(Machine {
+                total: gb * GIB,
+                cpus,
+            })
+            .slots
+        };
+        assert_eq!((slots(64, 3), slots(64, 8), slots(24, 15)), (2, 4, 4));
+        assert_eq!(slots(8, 8), 1, "too little memory for two");
     }
 
     #[test]

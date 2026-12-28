@@ -22,7 +22,7 @@ project follows [Semantic Versioning](https://semver.org/).
   24 GB machine): use `--heavy`, or set `light_max_gb`. `max_gb`,
   `start_gb` and `reserve_gb` at the top of the config file are now for
   heavy jobs. The default for `slots` is 1 per 6 GB of RAM (was 12), at most
-  one per two CPUs.
+  one per two CPUs (or 2, with fewer than 4).
 - Jobs started by 0.2 keep running and share the ledger. They follow their
   old rules (one queue, their own `slots`) until they are done.
 
