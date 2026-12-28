@@ -125,4 +125,4 @@ First release.
 - Release workflow building macOS (arm64, x86_64) and Linux x86_64 binaries.
 - macOS (sysctl, libproc) and Linux (`/proc`) support.
 
-[0.1.0]: https://github.com/himasnhu-at/memgate/releases/tag/v0.1.0
+[0.3.0]: https://github.com/Himasnhu-AT/memgate/releases/tag/v0.3.0

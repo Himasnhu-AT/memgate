@@ -1,5 +1,9 @@
 # memgate
 
+[![crates.io](https://img.shields.io/crates/v/memgate.svg)](https://crates.io/crates/memgate)
+[![CI](https://github.com/Himasnhu-AT/memgate/actions/workflows/ci.yml/badge.svg)](https://github.com/Himasnhu-AT/memgate/actions/workflows/ci.yml)
+[![license: MIT](https://img.shields.io/crates/l/memgate.svg)](https://github.com/Himasnhu-AT/memgate/blob/main/LICENSE)
+
 Run builds and other heavy commands without letting them exhaust the
 machine's memory, even when many of them start at once from different
 terminals.
@@ -51,17 +55,17 @@ cargo install memgate
 ```
 
 Prebuilt binaries for macOS (Apple silicon and Intel) and Linux x86_64 are
-attached to each [GitHub release](https://github.com/himasnhu-at/memgate/releases):
+attached to each [GitHub release](https://github.com/Himasnhu-AT/memgate/releases):
 
 ```sh
-tar -xzf memgate-v0.1.0-aarch64-apple-darwin.tar.gz
-install -m 755 memgate-v0.1.0-aarch64-apple-darwin/memgate ~/.local/bin/
+tar -xzf memgate-v0.3.0-aarch64-apple-darwin.tar.gz
+install -m 755 memgate-v0.3.0-aarch64-apple-darwin/memgate ~/.local/bin/
 ```
 
 From source:
 
 ```sh
-git clone https://github.com/himasnhu-at/memgate
+git clone https://github.com/Himasnhu-AT/memgate
 cd memgate
 cargo install --path .        # or: cargo build --release && cp target/release/memgate ~/.local/bin/
 ```
@@ -218,7 +222,7 @@ memgate: batch: 2 ok, 1 failed, 0 not run (1m31s)
 ```text
 $ memgate status
 Memory  █████████░░░░░░░░░░░  12.8 GB free of 24 GB, 11.2 GB used
-Slots   2 of 2 in use, heavy 0 of 1, 1 job waiting
+Slots   2 of 4 in use, heavy 0 of 1, 1 job waiting
 Light   starts at 4.4 GB free, killed at 4 GB
 Heavy   starts at 6 GB free, killed at 12 GB
 Floor   under 2.4 GB free, the newest job is killed, light ones first
@@ -228,7 +232,7 @@ Running
   81234  2m10s  3.10 GB  3.52 GB  code/server     cargo build --release
   81302  12.0s  1.02 GB  1.02 GB  client (login)  cargo test
 
-Waiting: the next light job starts when a slot frees up (2 of 2 in use)
+Waiting: the next job runs alone; it starts when all 2 running jobs have ended
   #    PID  WAITED  FOLDER       COMMAND
   1  81377    8.1s  code/server  [exclusive] cargo bench
 ```
@@ -256,24 +260,31 @@ or bar. `NO_COLOR` turns colors off.
 
 ```json
 {
-  "version": "0.1.0",
+  "version": "0.3.0",
   "state_dir": "...",
   "total_bytes": 25769803776,
   "available_bytes": 12025908428,
-  "settings": { "slots": 2, "max_bytes": 9663676416, "floor_bytes": 2576980377,
-                "start_bytes": 6442450944, "reserve_bytes": 6442450944 },
+  "settings": { "slots": 4, "heavy_slots": 1, "gpu_slots": 1, "gpu_running": 0,
+                "floor_bytes": 2576980378, "max_bytes": 12884901888,
+                "start_bytes": 6442450944, "reserve_bytes": 6442450944,
+                "light_max_bytes": 4294967296, "light_start_bytes": 4724464026,
+                "light_reserve_bytes": 2147483648 },
   "running": [ { "id": 41, "pid": 81233, "child_pid": 81234, "state": "running",
                  "command": "cargo build --release", "cwd": "...", "exclusive": false,
+                 "class": "light", "gpu": false, "slots": 4,
                  "queued_ms": 1760000000000, "started_ms": 1760000000500,
                  "rss_bytes": 3328599654, "peak_bytes": 3779571220,
-                 "reserve_bytes": 6442450944 } ],
+                 "reserve_bytes": 2147483648 } ],
   "queued": [ { "id": 44, "position": 1, "pid": 81377, "command": "cargo bench",
-                "cwd": "...", "exclusive": true, "queued_ms": 1760000123000,
-                "reserve_bytes": 6442450944 } ]
+                "cwd": "...", "exclusive": true, "class": "light",
+                "gpu": false, "queued_ms": 1760000123000,
+                "reserve_bytes": 2147483648 } ]
 }
 ```
 
 `pid` is the memgate process; `child_pid` leads the job's process group.
+`max_bytes`, `start_bytes` and `reserve_bytes` in `settings` are those of
+heavy jobs.
 
 ## Options and configuration
 
@@ -405,15 +416,18 @@ makes a small change and writes it back atomically (write, then rename).
 The lock is held for microseconds at a time.
 
 1. **Queue.** A new job takes the next ticket number and joins the queue.
-   Every poll interval (1 s) it checks whether it may start. Only the
-   job with the lowest ticket may start, so a big or exclusive job is not
-   overtaken forever by small ones behind it.
-2. **Admission.** The head of the queue starts when all of these hold:
+   Every poll interval (1 s) it checks whether it may start. Light and
+   heavy jobs queue separately, and in each queue only the job with the
+   lowest ticket may start. Nothing overtakes a waiting exclusive job.
+   Light jobs leave the last free slot to a waiting heavy job, and once it
+   has waited 10 minutes for memory they use, no more of them start before
+   it. If `slots` is not above `heavy_slots`, there is one queue.
+2. **Admission.** The first job of a queue starts when all of these hold:
    no exclusive job is running; if it is exclusive itself, nothing is
-   running; fewer than `slots` jobs are running; and the available memory,
-   minus what recently started jobs have reserved but not yet used, is at
-   least the larger of `--start-gb`, `--floor-gb` and its own
-   `--reserve-gb`.
+   running; fewer than `slots` jobs are running, and for a heavy job fewer
+   than `heavy_slots` heavy ones; and the available memory, minus what
+   recently started jobs have reserved but not yet used, is at least the
+   larger of the start size, `--floor-gb` and the reservation of its class.
 3. **Reservations.** Without them, two jobs queued behind a third would
    both see 6 GB free the moment it finishes and both start, though only
    one fits. So a job that just started counts as using
@@ -423,11 +437,10 @@ The lock is held for microseconds at a time.
    leader, its process group, and all descendants) every second, records
    RSS and peak in the ledger, and kills the job past `--max-gb`.
 5. **Machine pressure.** Any memgate that sees available memory under
-   `--floor-gb` picks the most recently started job and marks it in the
-   ledger; that job's memgate kills it. No other job is chosen while a kill
+   `--floor-gb` picks the most recently started light job, or heavy job if
+   no light one runs, and marks it in the ledger; that job's memgate kills it. No other job is chosen while a kill
    is in progress, or for a few seconds after it, so the freed memory is
-   seen before deciding again. If memory stays low, the next-newest job goes
-   next.
+   seen before deciding again. If memory stays low, the next one goes.
 6. **Stopping.** memgate sends SIGTERM to the process group and to every
    descendant it saw, waits `--grace-secs`, then sends SIGKILL. After a
    kill or a signal, anything left of the tree is killed too. Ctrl-C and
@@ -539,7 +552,7 @@ job are covered by the outer memgate's gate.
   checks slots against its own `slots` value. Each ledger entry records the
   `slots` its caller used, and a new job whose value differs from the
   others prints a warning, so a stray setting is visible.
-- **A stuck queue head blocks the queue.** If the first waiting memgate is
+- **A stuck queue head blocks its queue.** If the first waiting memgate is
   stopped (for example with Ctrl-Z in a terminal you forgot about), jobs
   behind it wait. `memgate status` shows who is first.
 - **Commands left running on purpose survive.** After a normal exit,
@@ -555,6 +568,7 @@ These environment variables exist for memgate's own tests and may change:
   FILE instead of running `log stream`.
 - `MEMGATE_TEST_STALL_MS=N`: the stall monitor sleeps N ms once, as a
   starved thread would.
+
 `MEMGATE_TEST_TOTAL_MB` and `MEMGATE_TEST_AVAILABLE_MB` fake the machine's
 memory, `MEMGATE_TEST_AVAILABLE_FILE` names a file whose number (MB) is
 read as available memory on every check, `MEMGATE_POLL_MS` sets the poll
@@ -562,4 +576,5 @@ interval and `MEMGATE_SETTLE_MS` the pause between pressure kills.
 
 ## License
 
-[MIT](LICENSE)
+[MIT](https://github.com/Himasnhu-AT/memgate/blob/main/LICENSE), by
+[Himanshu](https://github.com/Himasnhu-AT)
